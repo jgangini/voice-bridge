@@ -1,8 +1,9 @@
 [CmdletBinding()]
-param([string]$AudioHostProject = (Join-Path $PSScriptRoot '../audio-host'), [string]$NsisCompiler)
+param([string]$AudioHostProject, [string]$NsisCompiler)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+if (!$AudioHostProject) { $AudioHostProject = Join-Path $root 'audio-host' }
 $target = 'x86_64-pc-windows-msvc'
 $dist = Join-Path $root 'target/distribution'
 $stage = Join-Path $dist ('stage-' + [guid]::NewGuid().ToString('N'))
@@ -106,7 +107,7 @@ try {
     foreach ($file in @('setup.cmd', 'setup.ps1', 'README.md', 'LICENSE', 'docs')) {
         Copy-Item -LiteralPath (Join-Path $root $file) -Destination $stage -Recurse
     }
-    foreach ($file in @('setup-cables.ps1', 'native-settings.ps1', 'set-key.ps1', 'start-audio.ps1')) {
+    foreach ($file in @('uninstall.ps1', 'setup-cables.ps1', 'native-settings.ps1', 'set-key.ps1', 'start-audio.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $scripts
     }
     $licenses = Join-Path $stage 'licenses'

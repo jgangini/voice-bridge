@@ -7,51 +7,48 @@ $previousProject = $env:SONIOX_BRIDGE_ROOT
 try {
     $env:LOCALAPPDATA = Join-Path $fixture 'user'
     $env:SONIOX_BRIDGE_ROOT = $null
-    $install = Join-Path $env:LOCALAPPDATA 'Programs/SonioxVoiceBridge'
-    $legacy = Join-Path $install '.secrets'
+    $install = Join-Path $env:LOCALAPPDATA 'Programs/VoiceBridge'
+    $legacy = Join-Path $env:LOCALAPPDATA 'Programs/SonioxVoiceBridge/.secrets'
     [void][IO.Directory]::CreateDirectory($legacy)
     [IO.File]::WriteAllText((Join-Path $legacy 'soniox.key'), 'test-native-project-key')
     [IO.File]::WriteAllText((Join-Path $legacy 'languages.json'), '{}')
 
+    [IO.File]::WriteAllText((Join-Path $legacy 'openai.key'), 'board-only-fixture')
     Initialize-BridgeNativeSettings $install $env:LOCALAPPDATA
     $native = Get-BridgeNativeSettingsDirectory
     $key = Join-Path $native 'soniox.key'
     if ([IO.File]::ReadAllText($key) -cne 'test-native-project-key' -or ![IO.File]::Exists((Join-Path $native 'languages.json'))) {
         throw 'The native settings were not migrated.'
     }
-    if ([IO.Directory]::Exists($legacy)) { throw 'The native settings stayed in the install folder.' }
+    if (![IO.File]::Exists((Join-Path $legacy 'soniox.key')) -or [IO.File]::Exists((Join-Path $native 'openai.key'))) {
+        throw 'Migration must keep the original configuration and copy only Voice settings.'
+    }
 
     $development = Join-Path $fixture 'development'
     $developmentScripts = Join-Path $development 'scripts'
     $developmentSecrets = Join-Path $development '.secrets'
     [void][IO.Directory]::CreateDirectory($developmentScripts)
     [void][IO.Directory]::CreateDirectory($developmentSecrets)
-    foreach ($script in 'native-settings.ps1', 'preview-project-key.ps1', 'set-key.ps1') {
+    foreach ($script in 'native-settings.ps1', 'set-key.ps1') {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination $developmentScripts
     }
-    [IO.File]::WriteAllText((Join-Path $developmentSecrets 'soniox.key'), 'dock-fixture-project-key')
-    $preview = Join-Path $developmentScripts 'preview-project-key.ps1'
+    $writer = Join-Path $developmentScripts 'set-key.ps1'
     $shell = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
-    $mask = [string][char]0x2022 * 4
-
-    $label = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $preview -Action project_key
-    if ($LASTEXITCODE -or $label -cne ('test' + $mask)) { throw 'Browser did not use the migrated Windows key.' }
-    'next-fixture-key' | & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $preview -Action save_project_key | Out-Null
-    if ($LASTEXITCODE -or [IO.File]::ReadAllText($key) -cne 'next-fixture-key') { throw 'Browser did not update the native key.' }
+    'next-fixture-key' | & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $writer -NativeSettings -FromStdin
+    if ($LASTEXITCODE -or [IO.File]::ReadAllText($key) -cne 'next-fixture-key') { throw 'The native key did not rotate.' }
 
     [void][IO.Directory]::CreateDirectory($legacy)
     [IO.File]::WriteAllText((Join-Path $legacy 'soniox.key'), 'old-key-should-stay-unused')
     Initialize-BridgeNativeSettings $install $env:LOCALAPPDATA
     if ([IO.File]::ReadAllText($key) -cne 'next-fixture-key') { throw 'An upgrade overwrote the current native key.' }
-
-    & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $preview -Action remove_project_key
+    [IO.File]::Delete($key)
     Initialize-BridgeNativeSettings $install $env:LOCALAPPDATA
-    $label = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $preview -Action project_key
-    if ($LASTEXITCODE -or [IO.File]::Exists($key) -or $label) { throw 'The removed key reappeared.' }
+    if ([IO.File]::Exists($key)) { throw 'The removed key reappeared.' }
 
-    $env:SONIOX_BRIDGE_ROOT = $development
-    $label = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $preview -Action project_key
-    if ($LASTEXITCODE -or $label -cne ('dock' + $mask)) { throw 'The explicit project did not keep its key.' }
+    'development-fixture' | & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $writer -FromStdin
+    if ($LASTEXITCODE -or [IO.File]::Exists($key) -or [IO.File]::ReadAllText((Join-Path $developmentSecrets 'soniox.key')) -cne 'development-fixture') {
+        throw 'Development credentials did not remain separate from the installed credentials.'
+    }
     Write-Host 'Native migration, upgrade, rotation, removal and explicit project settings passed.'
 } finally {
     $env:LOCALAPPDATA = $previousLocal

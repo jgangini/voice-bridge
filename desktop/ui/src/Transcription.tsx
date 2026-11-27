@@ -9,7 +9,7 @@ export function Transcription({ send, language, configured, disabled, demo }: {
   const [phrases, setPhrases] = useState<string[]>([]);
   const [caption, setCaption] = useState<Caption>();
   const issueKey = useCallback(() => send({ action: "speech_key" }), [send]);
-  const { listening, starting, start, stop, error } = useSpeech(issueKey,
+  const { listening, starting, finishing, start, stop, error } = useSpeech(issueKey,
     phrase => setPhrases(current => [...current, phrase]), language, setCaption);
   const active = starting || listening;
   return <section className="primary-pane" aria-labelledby="transcription-title">
@@ -21,8 +21,8 @@ export function Transcription({ send, language, configured, disabled, demo }: {
         "Transcribe your default microphone. Leaving this tab stops dictation and clears the text."}</p>
     </div></header>
     <div className="actions">
-      <button className="primary" onClick={active ? stop : start} disabled={!active && (demo || disabled || !configured)}>
-        {active ? "Stop transcription" : "Start transcription"}
+      <button className="primary" onClick={active ? stop : start} disabled={finishing || (!active && (demo || disabled || !configured))}>
+        {finishing ? "Finishing…" : active ? "Stop transcription" : "Start transcription"}
       </button>
       <span role="status">{starting ? "Connecting…" : listening ? "Listening…" : ""}</span>
     </div>

@@ -2,21 +2,7 @@
 param([switch]$FromStdin, [switch]$BalanceKey, [switch]$NativeSettings)
 
 $ErrorActionPreference = 'Stop'
-function Protect-KeyFile([string]$Path) {
-    $acl = [Security.AccessControl.FileSecurity]::new()
-    $acl.SetAccessRuleProtection($true, $false)
-    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
-    foreach ($principal in @($currentUser, $system)) {
-        $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($principal, 'FullControl', 'Allow'))
-    }
-    $file = [IO.FileInfo]::new($Path)
-    if ($PSVersionTable.PSEdition -eq 'Core') {
-        [IO.FileSystemAclExtensions]::SetAccessControl($file, $acl)
-    } else {
-        $file.SetAccessControl($acl)
-    }
-}
+. (Join-Path $PSScriptRoot 'native-settings.ps1')
 
 if ($BalanceKey) {
     if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA) -or -not [IO.Path]::IsPathRooted($env:LOCALAPPDATA)) {
@@ -28,7 +14,6 @@ if ($BalanceKey) {
 } else {
     $profilePath = Join-Path (Split-Path $PSScriptRoot -Parent) '.secrets'
     if ($NativeSettings) {
-        . (Join-Path $PSScriptRoot 'native-settings.ps1')
         $profilePath = Get-BridgeNativeSettingsDirectory
     }
     $directory = [IO.Directory]::CreateDirectory($profilePath)

@@ -13,13 +13,17 @@ it("reports a project-key error and releases the microphone when issuing a sessi
   expect(stop).toHaveBeenCalledOnce();
   expect(result.current.listening).toBe(false);
 });
-it("replaces live captions, sends only finalized phrases, and clears captions when stopped", async () => {
+it.each(["finish", "cancel"] as const)("keeps final speech on Stop and cancels immediately on unmount (%s)", async mode => {
   const stopTrack = vi.fn();
   const track = { stop: stopTrack };
   const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
   const mic = vi.fn().mockResolvedValue(stream);
   vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: mic } });
+  let recorder!: Recorder;
   class Recorder {
+    constructor() { recorder = this; }
+    ondataavailable = (_event: {data: Blob}) => {};
+    onstop = () => {};
     static isTypeSupported = () => true;
     state = "inactive";
     start() { this.state = "recording"; }
@@ -28,6 +32,8 @@ it("replaces live captions, sends only finalized phrases, and clears captions wh
   vi.stubGlobal("MediaRecorder", Recorder);
   let socket!: Socket;
   class Socket {
+    static OPEN = 1;
+    readyState = Socket.OPEN;
     send = vi.fn();
     close = vi.fn();
     onmessage = (_event: {data: string}) => {};
@@ -68,6 +74,24 @@ it("replaces live captions, sends only finalized phrases, and clears captions wh
   expect(onCaption).not.toHaveBeenCalled();
   act(() => frame({ text: "y un cuadrado", is_final: true }, { text: "<end>", is_final: true }));
   expect(onCaption).toHaveBeenCalledExactlyOnceWith({ text: "y un cuadrado", final: true });
+  act(() => frame({ text: "last phra", is_final: false }));
+  if (mode === "cancel") {
+    unmount();
+    expect(stopTrack).toHaveBeenCalledOnce();
+    expect(socket.close).toHaveBeenCalledOnce();
+    expect(socket.send).not.toHaveBeenCalledWith("");
+    act(() => frame({ text: "late data", is_final: true }, { text: "<end>", is_final: true }));
+    expect(onFinal).toHaveBeenCalledTimes(3);
+    return;
+  }
+  act(() => result.current.stop());
+  expect(result.current.finishing).toBe(true);
+  expect(stopTrack).toHaveBeenCalledOnce();
+  expect(socket.close).not.toHaveBeenCalled();
+  const audio = new Blob(["final audio"]);
+  recorder.ondataavailable({ data: audio });
+  recorder.onstop();
+  expect(socket.send.mock.calls.slice(-2)).toEqual([[audio], [""]]);
   act(() => socket.onmessage({ data: JSON.stringify({ finished: true, tokens: [{ text: "last phrase", is_final: true }] }) }));
   expect(onFinal).toHaveBeenLastCalledWith("last phrase");
   act(() => result.current.stop());

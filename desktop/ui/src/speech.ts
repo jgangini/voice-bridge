@@ -5,7 +5,7 @@ type Session = {
   issueKey: () => Promise<string>;
   signal: AbortSignal;
   language: string;
-  ready: () => void;
+  ready: (finish: () => void) => void;
   final: (text: string) => void;
   caption: (caption?: Caption) => void;
   end: (error?: string) => void;
@@ -22,13 +22,13 @@ async function sonioxSpeech(session: Session) {
   session.signal.addEventListener("abort", stopTracks, { once: true });
   const token = await session.issueKey();
   if (!/^snx_temp_[A-Za-z0-9._~-]{1,2039}$/.test(token)) throw new Error("Could not obtain a temporary transcription key.");
-  if (!session.signal.aborted) streamToSoniox(session, stream, token);
+  if (!session.signal.aborted) streamToSoniox(session, stream, token, stopTracks);
 }
 
-function streamToSoniox(session: Session, stream: MediaStream, token: string) {
+function streamToSoniox(session: Session, stream: MediaStream, token: string, stopTracks: () => void) {
   const recorder = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" });
   const socket = new WebSocket("wss://stt-rt.soniox.com/transcribe-websocket", ["soniox-api-key", token]);
-  const deadline = setTimeout(() => session.end("Could not connect to Soniox. Check your network and retry."), 15_000);
+  let deadline = setTimeout(() => session.end("Could not connect to Soniox. Check your network and retry."), 15_000);
   session.signal.addEventListener("abort", () => {
     clearTimeout(deadline);
     if (recorder.state !== "inactive") recorder.stop();
@@ -52,7 +52,15 @@ function streamToSoniox(session: Session, stream: MediaStream, token: string) {
         enable_endpoint_detection: true, max_endpoint_delay_ms: 1000,
       }));
       recorder.start(100);
-      session.ready();
+      session.ready(() => {
+        recorder.onstop = () => {
+          if (!session.signal.aborted && socket.readyState === WebSocket.OPEN) socket.send("");
+        };
+        recorder.stop();
+        session.signal.removeEventListener("abort", stopTracks);
+        stopTracks();
+        deadline = setTimeout(() => session.end("Soniox did not confirm the final transcript in time."), 15_000);
+      });
     } catch { session.end("Could not start dictation. Check your microphone."); }
   };
   socket.onerror = () => session.end("Could not connect to Soniox. Check your network and start listening again.");
@@ -64,19 +72,28 @@ export function useSpeech(issueKey: () => Promise<string>, onFinal: (text: strin
   const callback = useRef(onFinal);
   const captionCallback = useRef(onCaption);
   const active = useRef<AbortController | null>(null);
-  const [state, setState] = useState<"idle" | "starting" | "listening">("idle");
+  const finishRecording = useRef<(() => void) | null>(null);
+  const [state, setState] = useState<"idle" | "starting" | "listening" | "finishing">("idle");
   const [error, setError] = useState("");
   useEffect(() => {
     callback.current = onFinal;
     captionCallback.current = onCaption;
   }, [onFinal, onCaption]);
-  const stop = useCallback(() => {
+  const cancel = useCallback(() => {
+    finishRecording.current = null;
     active.current?.abort();
     active.current = null;
     setState("idle");
     captionCallback.current?.();
   }, []);
-  useEffect(() => () => { active.current?.abort(); active.current = null; }, []);
+  const stop = useCallback(() => {
+    if (!finishRecording.current) return cancel();
+    const finish = finishRecording.current;
+    finishRecording.current = null;
+    setState("finishing");
+    finish();
+  }, [cancel]);
+  useEffect(() => () => { finishRecording.current = null; active.current?.abort(); active.current = null; }, []);
   const start = useCallback(() => {
     if (active.current) return;
     const controller = new AbortController();
@@ -85,12 +102,15 @@ export function useSpeech(issueKey: () => Promise<string>, onFinal: (text: strin
     setState("starting");
     const session: Session = {
       signal: controller.signal, language, issueKey,
-      ready: () => { if (!controller.signal.aborted) setState("listening"); },
+      ready: (finish) => {
+        finishRecording.current = finish;
+        setState("listening");
+      },
       final: (text) => { if (!controller.signal.aborted && text) callback.current(text); },
       caption: (caption) => { if (!controller.signal.aborted) captionCallback.current?.(caption); },
       end: (message) => {
         if (controller.signal.aborted) return;
-        stop();
+        cancel();
         if (message) setError(message);
       },
     };
@@ -106,6 +126,6 @@ export function useSpeech(issueKey: () => Promise<string>, onFinal: (text: strin
       }
     }
     void run();
-  }, [language, issueKey, stop]);
-  return { listening: state === "listening", starting: state === "starting", start, stop, error };
+  }, [language, issueKey, cancel]);
+  return { listening: state === "listening", starting: state === "starting", finishing: state === "finishing", start, stop, error };
 }

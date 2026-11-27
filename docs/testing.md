@@ -19,3 +19,5 @@ El paquete de Windows reúne la interfaz Tauri, el motor y el host compilados de
 
 Para una prueba de extremo a extremo usa el [tutorial de micrófono y Zoom](tutorial.md). Las pruebas automatizadas verifican la trama PCM, los estados de la interfaz y el ciclo de la transcripción con entradas controladas. El reconocimiento en vivo, la traducción del proveedor y la calidad de los dispositivos se comprueban con una clave y audio reales.
 
+
+Para comprobar el instalador sin instalar la aplicación, ejecuta `VoiceBridge-Setup-x64.exe /S /CHECKONLY`. Para probar la migración de ajustes con datos ficticios, ejecuta `./scripts/test-native-settings.ps1`. El desinstalador de Voice Bridge conserva los archivos de usuario y permite mantener la pizarra instalada.
