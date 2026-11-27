@@ -5,6 +5,20 @@ function Get-BridgeNativeSettingsDirectory([string]$LocalAppData = $env:LOCALAPP
     Join-Path $LocalAppData 'CodexVoiceBridge/native-settings'
 }
 
+function Get-BridgePreviousDockerProject([string]$InstallRoot, [string]$LocalAppData) {
+    $previous = if ([IO.Directory]::Exists($InstallRoot)) { $InstallRoot } else { Join-Path $LocalAppData 'Programs/SonioxVoiceBridge' }
+    $profile = Join-Path $previous 'DockerProject.txt'
+    if (![IO.File]::Exists($profile)) { return }
+    foreach ($path in $previous, $profile) {
+        if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Unexpected linked Docker profile.'
+        }
+    }
+    $project = [IO.File]::ReadAllText($profile).Trim()
+    if (![IO.Path]::IsPathRooted($project)) { throw 'The saved Docker project path must be absolute.' }
+    return $project
+}
+
 function Protect-KeyFile([string]$Path) {
     $acl = [Security.AccessControl.FileSecurity]::new()
     $acl.SetAccessRuleProtection($true, $false)

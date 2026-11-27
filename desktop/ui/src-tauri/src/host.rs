@@ -17,6 +17,8 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
 
+const MAX_KEY_BYTES: usize = 4096;
+
 #[derive(Clone)]
 pub struct Project {
     root: PathBuf,
@@ -157,17 +159,11 @@ impl Devices {
 }
 
 fn exact_device<'a>(devices: &'a [Device], name: &str) -> Result<&'a Device, String> {
-    let mut matches = devices
-        .iter()
-        .filter(|device| device.name.eq_ignore_ascii_case(name));
+    let mut matches = devices.iter().filter(|device| device.name == name);
     let selected = matches.next().ok_or_else(|| {
         format!("Audio device not found: {name}. Refresh devices and choose it again.")
     })?;
-    let lower = name.to_lowercase();
-    let first = devices
-        .iter()
-        .find(|device| device.name.to_lowercase().contains(&lower));
-    if matches.next().is_some() || !first.is_some_and(|device| std::ptr::eq(device, selected)) {
+    if matches.next().is_some() {
         return Err(format!(
             "Windows cannot identify {name} unambiguously. Rename it in Windows audio settings."
         ));
@@ -340,10 +336,10 @@ impl Project {
         let file = std::fs::File::open(self.settings_dir().join("soniox.key"))
             .map_err(|_| "Save a Soniox API key in Settings before managing voices.")?;
         let mut value = String::new();
-        file.take(4097)
+        file.take(MAX_KEY_BYTES as u64 + 1)
             .read_to_string(&mut value)
             .map_err(|_| "Could not read the API key. Save it again in Settings.")?;
-        if value.len() > 4096
+        if value.len() > MAX_KEY_BYTES
             || value.trim().is_empty()
             || value.trim().chars().any(char::is_whitespace)
         {
@@ -479,6 +475,11 @@ impl Project {
     }
 
     fn write_key(&self, value: &str, billing: bool) -> Result<(), String> {
+        if value.len() > MAX_KEY_BYTES {
+            return Err(format!(
+                "The API key must be at most {MAX_KEY_BYTES} bytes."
+            ));
+        }
         if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err("Enter a single-line API key without spaces.".into());
         }
@@ -839,6 +840,40 @@ mod tests {
     }
 
     #[test]
+    fn preview_script_requires_one_exact_endpoint_name() {
+        let fixture = tempfile::tempdir().unwrap();
+        let pilot = fixture.path().join("inventory.cmd");
+        fs::write(&pilot, "@type \"%~dp0devices.json\"\r\n").unwrap();
+        let inventory = fixture.path().join("devices.json");
+        let select = |inputs: &[&str], name: &str| {
+            let describe = |name: &str| serde_json::json!({ "name": name, "sample_rate": 48000 });
+            let devices = serde_json::json!({
+                "inputs": inputs.iter().map(|name| describe(name)).collect::<Vec<_>>(),
+                "outputs": [describe("Headphones")],
+            });
+            fs::write(&inventory, devices.to_string()).unwrap();
+            script(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/start-audio.ps1"))
+                .arg("-BridgePath")
+                .arg(&pilot)
+                .args([
+                    "-CheckOnly",
+                    "-InputDevice",
+                    name,
+                    "-OutputDevice",
+                    "Headphones",
+                ])
+                .env("LOCALAPPDATA", fixture.path())
+                .status()
+                .unwrap()
+                .success()
+        };
+        let names = ["Other Desk Mic", "desk mic", "Desk Mic"];
+        assert!(select(&names, "Desk Mic"));
+        assert!(!select(&names, "DESK MIC"));
+        assert!(!select(&["Desk Mic", "Desk Mic"], "Desk Mic"));
+    }
+
+    #[test]
     fn zoom_requires_exact_devices_and_distinct_virtual_cables() {
         let device = |name: &str| Device {
             name: name.into(),
@@ -890,6 +925,12 @@ mod tests {
         );
         outgoing.input = "Desk Microphone".into();
         devices.inputs.insert(0, device("Other Desk Microphone"));
+        devices.inputs.insert(0, device("desk microphone"));
+        assert_eq!(
+            devices.zoom_cables(&outgoing, None),
+            Ok((Cable("CABLE"), None))
+        );
+        devices.inputs.insert(0, device("Desk Microphone"));
         assert!(
             devices
                 .zoom_cables(&outgoing, None)
@@ -985,11 +1026,28 @@ mod tests {
         );
         project.store_key("synthetic-long-key-7392").unwrap();
         assert!(project.store_key("invalid\ninput").is_err());
+        let oversized = "é".repeat(MAX_KEY_BYTES / 2 + 1);
+        assert!(project.store_key(&oversized).is_err());
+        let mut writer = script(&scripts.join("set-key.ps1"))
+            .arg("-FromStdin")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(oversized.as_bytes())
+            .unwrap();
+        assert!(!writer.wait().unwrap().success());
         assert_eq!(
             project.saved_key_label().unwrap().as_deref(),
             Some("synt••••")
         );
         assert_eq!(fs::read(&stored).unwrap(), b"synthetic-long-key-7392");
+        let at_limit = "x".repeat(MAX_KEY_BYTES);
+        project.store_key(&at_limit).unwrap();
+        assert_eq!(project.read_key().unwrap(), at_limit);
         let other = stored.with_file_name("languages.json");
         fs::write(&other, b"fixture").unwrap();
         project.remove_key().unwrap();

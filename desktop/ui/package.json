@@ -1,6 +1,6 @@
 {
   "name": "soniox-voice-bridge-ui",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "engines": {
@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "vite --mode arko-ui",
     "dev:ui": "npm run dev",
+    "dev:native": "vite --mode tauri",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "build": "vite build",

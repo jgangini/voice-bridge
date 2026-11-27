@@ -144,7 +144,7 @@ struct Settings {
 fn settings(project: &Project) -> Result<Settings, String> {
     let preview = project.saved_preview();
     let installed = project.is_installed();
-    let zoom = Setup::load(installed)?.unwrap_or_else(|| {
+    let zoom = Setup::load(installed).unwrap_or_else(|| {
         let mut setup = Setup::default();
         if installed && let Ok(devices) = project.devices() {
             setup.outgoing = crate::zoom_setup::playback_cables(&devices)
@@ -198,6 +198,49 @@ fn balance(key: &str) -> Result<VoiceBalance, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn corrupt_zoom_profile_still_returns_project_key_and_languages() {
+        const CHILD: &str = "VOICE_BRIDGE_SETTINGS_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let response = to_value(settings(&Project::locate().unwrap()).unwrap()).unwrap();
+            assert_eq!(response["projectKey"], "fixt••••");
+            assert_eq!(
+                response["languages"],
+                json!({"native":"de","outgoing":"it","incoming":"fr"})
+            );
+            assert_eq!(response["zoom"]["microphone"], "");
+            return;
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let scripts = fixture.path().join("scripts");
+        let secrets = fixture.path().join(".secrets");
+        let local = fixture.path().join("user");
+        let zoom = local.join("CodexVoiceBridge");
+        for dir in [&scripts, &secrets, &zoom] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for name in ["set-key.ps1", "start-audio.ps1"] {
+            std::fs::write(scripts.join(name), []).unwrap();
+        }
+        std::fs::write(secrets.join("soniox.key"), "fixture-project-key").unwrap();
+        std::fs::write(
+            secrets.join("languages.json"),
+            br#"{"native":"de","outgoing":"it","incoming":"fr"}"#,
+        )
+        .unwrap();
+        std::fs::write(zoom.join("Zoom.json"), b"{").unwrap();
+        // The child exercises the normal settings paths without changing the parallel test process.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .env("SONIOX_BRIDGE_ROOT", fixture.path())
+            .env("LOCALAPPDATA", local)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 
     #[test]
     fn ipc_does_not_accept_paths_for_voice_samples() {

@@ -1,6 +1,6 @@
 use crate::host::{Cable, Device, Devices, Selection};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -23,16 +23,12 @@ fn setup_path(installed: bool) -> Result<PathBuf, String> {
 }
 
 impl Setup {
-    pub(super) fn load(installed: bool) -> Result<Option<Self>, String> {
-        setup_path(installed).and_then(|path| match std::fs::File::open(path) {
-            Ok(file) => serde_json::from_reader(file)
-                .map_err(|_| {
-                    "Choose your Zoom devices again. The saved setup is unreadable.".into()
-                })
-                .map(Some),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err("Could not read the saved Zoom devices.".into()),
-        })
+    pub(super) fn load(installed: bool) -> Option<Self> {
+        Self::read_from(&setup_path(installed).ok()?)
+    }
+
+    fn read_from(path: &Path) -> Option<Self> {
+        serde_json::from_reader(std::fs::File::open(path).ok()?).ok()
     }
 
     pub(super) fn choose_incoming(&mut self, devices: &Devices) -> bool {
@@ -119,6 +115,17 @@ pub(super) fn playback_cables(devices: &Devices) -> impl Iterator<Item = &Device
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_zoom_preferences_can_be_reselected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ZoomInstalled.json");
+        assert!(Setup::read_from(&path).is_none());
+        std::fs::write(&path, b"invalid JSON").unwrap();
+        assert!(Setup::read_from(&path).is_none());
+        std::fs::write(&path, br#"{"microphone":"Desk Mic"}"#).unwrap();
+        assert_eq!(Setup::read_from(&path).unwrap().microphone, "Desk Mic");
+    }
 
     #[test]
     fn zoom_setup_maps_only_independent_cables_and_allows_original_audio() {

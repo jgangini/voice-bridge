@@ -104,9 +104,10 @@ try {
     } finally { Pop-Location }
     $desktop = Build-BridgeComponent $uiManifest (Join-Path $ui 'src-tauri/target') 'soniox-voice-bridge-ui' 'tauri/custom-protocol'
     Copy-Item -LiteralPath $desktop -Destination $bin
-    foreach ($file in @('setup.cmd', 'setup.ps1', 'README.md', 'LICENSE', 'docs')) {
-        Copy-Item -LiteralPath (Join-Path $root $file) -Destination $stage -Recurse
+    foreach ($file in @('setup.cmd', 'setup.ps1', 'README.md', 'LICENSE')) {
+        Copy-Item -LiteralPath (Join-Path $root $file) -Destination $stage
     }
+    & (Join-Path $PSScriptRoot 'copy-package-docs.ps1') -SourceRoot $root -Destination $stage
     foreach ($file in @('uninstall.ps1', 'setup-cables.ps1', 'native-settings.ps1', 'set-key.ps1', 'start-audio.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $scripts
     }

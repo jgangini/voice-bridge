@@ -10,6 +10,8 @@ Instala Voice Bridge con el [paquete de Windows](../README.md#instalación-en-wi
 
 ## Escuchar una traducción
 
+Preview y Zoom usan el nombre completo del dispositivo que muestra Windows. Si dos dispositivos tienen exactamente el mismo nombre, cambia el nombre de uno en Windows y actualiza la lista en Voice Bridge.
+
 1. En **Preview**, selecciona tu micrófono físico y tus auriculares. Configura **I speak** como español y **Translate my voice to** como inglés.
 2. Pulsa **Start preview**, pronuncia una frase corta y escucha el resultado. Pulsa **Stop preview** antes de cambiar a la ruta de Zoom.
 3. En **Settings** puedes seleccionar una voz de salida de tu proyecto. La clave de organización sirve para consultar el saldo. Grabar o cargar una muestra para clonar una voz es opcional.
@@ -22,4 +24,6 @@ Instala Voice Bridge con el [paquete de Windows](../README.md#instalación-en-wi
 4. Pulsa **Start Zoom** en Voice Bridge y usa la prueba de micrófono de Zoom para verificar la salida. Al terminar pulsa **Stop Zoom audio** y restaura los dispositivos habituales en Zoom.
 
 El host de Windows abre las rutas de audio seleccionadas. El motor local intercambia audio y traducciones con Soniox. El recorrido de transcripción visible usa un token temporal para enviar directamente el audio del micrófono a Soniox. [Arquitectura](architecture.md)
+
+Si se dañan las preferencias de dispositivos de Zoom, puedes seguir transcribiendo con la clave y los idiomas guardados. Revisa los dispositivos en **Settings** y **Zoom** antes de iniciar el audio de la reunión.
 

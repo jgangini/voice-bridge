@@ -34,7 +34,10 @@ try {
     if (-not $value -or $value -match '[\s\p{C}]') {
         throw 'Enter a single-line API key without spaces.'
     }
-    if ($BalanceKey -and ($value.Length -gt 4096 -or $value -match '[^!-~]')) {
+    if ([Text.Encoding]::UTF8.GetByteCount($value) -gt 4096) {
+        throw 'The API key must be at most 4096 bytes.'
+    }
+    if ($BalanceKey -and $value -match '[^!-~]') {
         throw 'Enter a valid organization Balance API key.'
     }
     [IO.File]::Open($temporary, 'CreateNew', 'Write', 'None').Dispose()

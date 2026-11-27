@@ -34,14 +34,9 @@ function Select-Endpoint($Devices, [string]$Name, [string]$Role) {
         }
         $Name = $Devices[$selection - 1].name
     }
-    # The pilot accepts substrings and silently falls back to the Windows default.
-    $exact = @($Devices | Where-Object { [string]::Equals($_.name, $Name, 'OrdinalIgnoreCase') })
+    $exact = @($Devices | Where-Object { [string]::Equals($_.name, $Name, 'Ordinal') })
     if ($exact.Count -ne 1) {
         throw "The name '$Name' must match exactly one device for $Role. Run -ListDevices."
-    }
-    $first = $Devices | Where-Object { $_.name.IndexOf($Name, [StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -First 1
-    if ($first.name -cne $exact[0].name) {
-        throw "The pilot would select '$($first.name)' for '$Name'. Rename the device in Windows."
     }
     return $exact[0]
 }

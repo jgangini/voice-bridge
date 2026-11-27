@@ -10,6 +10,27 @@ try {
     $install = Join-Path $env:LOCALAPPDATA 'Programs/VoiceBridge'
     $legacy = Join-Path $env:LOCALAPPDATA 'Programs/SonioxVoiceBridge/.secrets'
     [void][IO.Directory]::CreateDirectory($legacy)
+    $legacyProfile = Join-Path (Split-Path $legacy -Parent) 'DockerProject.txt'
+    $dockerProject = Join-Path $fixture 'old Docker project'
+    [void][IO.Directory]::CreateDirectory((Join-Path $dockerProject 'scripts'))
+    foreach ($entry in 'compose.yaml','scripts/set-key.ps1','scripts/start-audio.ps1') {
+        [IO.File]::WriteAllText((Join-Path $dockerProject $entry), '# migration fixture')
+    }
+    [IO.File]::WriteAllText($legacyProfile, $dockerProject + [Environment]::NewLine)
+    if ((Get-BridgePreviousDockerProject $install $env:LOCALAPPDATA) -cne $dockerProject) {
+        throw 'The first upgrade lost the combined application Docker project.'
+    }
+    [void][IO.Directory]::CreateDirectory($install)
+    if (Get-BridgePreviousDockerProject $install $env:LOCALAPPDATA) {
+        throw 'An existing native installation must keep its profile on upgrade.'
+    }
+    $currentProfile = Join-Path $install 'DockerProject.txt'
+    $currentProject = Join-Path $fixture 'new Docker project'
+    [IO.File]::WriteAllText($currentProfile, $currentProject)
+    if ((Get-BridgePreviousDockerProject $install $env:LOCALAPPDATA) -cne $currentProject) {
+        throw 'The current Docker profile must take precedence.'
+    }
+    [IO.File]::Delete($currentProfile)
     [IO.File]::WriteAllText((Join-Path $legacy 'soniox.key'), 'test-native-project-key')
     [IO.File]::WriteAllText((Join-Path $legacy 'languages.json'), '{}')
 
