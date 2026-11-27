@@ -1,5 +1,6 @@
 Unicode true
 Name "Voice Bridge"
+Icon "${__FILEDIR__}\..\desktop\ui\src-tauri\icons\icon.ico"
 OutFile "${INSTALLER}"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma

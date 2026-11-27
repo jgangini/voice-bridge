@@ -167,13 +167,14 @@ try {
     $shell = New-Object -ComObject WScript.Shell
     $link = $shell.CreateShortcut((Join-Path $startMenu 'Voice Bridge.lnk'))
     $link.TargetPath = $app
+    $link.IconLocation = "$app,0"
     $link.WorkingDirectory = $destination
     $link.Save()
     $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\jgangini.VoiceBridge'
     New-Item -Path $key -Force | Out-Null
     $shellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $uninstall = '"{0}" -NoProfile -ExecutionPolicy Bypass -File "{1}"' -f $shellPath, (Join-Path $destination 'scripts/uninstall.ps1')
-    $metadata = @{ DisplayName = 'Voice Bridge'; DisplayVersion = '0.1.0'; InstallLocation = $destination;
+    $metadata = @{ DisplayName = 'Voice Bridge'; DisplayVersion = '0.1.1'; InstallLocation = $destination;
         DisplayIcon = $app; UninstallString = $uninstall; QuietUninstallString = $uninstall }
     foreach ($name in $metadata.Keys) { Set-ItemProperty -LiteralPath $key -Name $name -Value $metadata[$name] }
     Write-Host 'Voice Bridge is installed. Open it from the Windows Start menu.'

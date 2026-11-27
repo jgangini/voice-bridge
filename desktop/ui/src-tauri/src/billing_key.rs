@@ -50,6 +50,11 @@ mod tests {
         fs::create_dir_all(&scripts).unwrap();
         let script = scripts.join("set-key.ps1");
         fs::write(&script, include_bytes!("../../../../scripts/set-key.ps1")).unwrap();
+        fs::write(
+            scripts.join("native-settings.ps1"),
+            include_bytes!("../../../../scripts/native-settings.ps1"),
+        )
+        .unwrap();
         let local = fixture.path().join("appdata");
         let key_path = local.join(FILE_NAME);
         let save = |test_value: &str| {

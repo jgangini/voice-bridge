@@ -964,6 +964,11 @@ mod tests {
             include_bytes!("../../../../scripts/set-key.ps1"),
         )
         .unwrap();
+        fs::write(
+            scripts.join("native-settings.ps1"),
+            include_bytes!("../../../../scripts/native-settings.ps1"),
+        )
+        .unwrap();
         let project = Project {
             root: temp.path().into(),
             pilot: PathBuf::new(),
