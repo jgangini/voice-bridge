@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import type { Balance, Devices, Languages, Send, Settings as SavedSettings, Voice } from "./bridge";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import type { Balance, Devices, Send, Settings as SavedSettings, Voice } from "./bridge";
 import { Picker, RefreshButton } from "./controls";
 import mic from "../../assets/lucide-mic.svg?no-inline";
 import upload from "../../assets/lucide-upload.svg?no-inline";
@@ -47,12 +47,14 @@ function KeyEditor({ id, label, prefix, close, save, maxLength }: {
   }
   return <form data-ui={id} onSubmit={(event) => void submit(event)}>
     <div className="field-action">
-      <input ref={input} id={`${id}-input`} data-ui={`${id}-input`} type="password"
-        aria-label={label}
-        className="masked-key" placeholder={`${prefix}••••••••`}
-        autoComplete="off" spellCheck={false} maxLength={maxLength} value={value} disabled={saving}
-        onChange={(event) => { setValue(event.target.value); setError(""); }}
-        aria-invalid={Boolean(error)} aria-describedby={error ? `${id}-error` : undefined} />
+      <label className="field field--inset" htmlFor={`${id}-input`}>
+        <span>{label}</span>
+        <input ref={input} id={`${id}-input`} data-ui={`${id}-input`} type="password"
+          className="masked-key" placeholder={`${prefix}••••••••`}
+          autoComplete="off" spellCheck={false} maxLength={maxLength} value={value} disabled={saving}
+          onChange={(event) => { setValue(event.target.value); setError(""); }}
+          aria-invalid={Boolean(error)} aria-describedby={error ? `${id}-error` : undefined} />
+      </label>
       <div className="actions">
         <button type="submit" className="primary" disabled={saving || !value.trim()}>{saving ? "Saving…" : "Save"}</button>
         <button type="button" disabled={saving} onClick={close}>Cancel</button>
@@ -66,8 +68,11 @@ function KeyStatusRow({ id, label, value, positive, children }: {
   id: string; label: string; value: string; positive?: boolean; children: ReactNode;
 }) {
   return <div className="field-action settings-control-row">
-    <input id={id} data-ui={id} aria-label={label} className={`masked-key${positive ? " key-status-positive" : ""}`}
-      value={value} readOnly />
+    <label className="field field--inset" htmlFor={id}>
+      <span>{label}</span>
+      <input id={id} data-ui={id} className={`masked-key${positive ? " key-status-positive" : ""}`}
+        value={value} readOnly />
+    </label>
     <div className="actions">{children}</div>
   </div>;
 }
@@ -98,8 +103,7 @@ function ProjectKeySettings({ value, editing, setEditing, save, removal, audioIn
   value: string | null; editing: boolean; setEditing: (editing: boolean) => void;
   save: (value: string) => Promise<void>; removal: ReturnType<typeof useKeyRemoval>; audioInUse: boolean;
 }) {
-  return <section className="settings-group" aria-labelledby="project-key-title" data-ui="project-key">
-    <h2 className="label-heading" id="project-key-title">{projectKeyTitle}</h2>
+  return <section className="settings-group" aria-label={projectKeyTitle} data-ui="project-key">
     {editing ? <KeyEditor id="project-key-editor" label={projectKeyTitle} prefix="snx_proj_" close={() => setEditing(false)} save={save} />
       : <KeyStatusRow id="saved-api-key" label={projectKeyTitle} value={value ?? "No key saved"} positive={Boolean(value)}>
         <button data-ui="change-project-key" aria-label={value ? "Change project API key" : "Add project API key"}
@@ -110,10 +114,10 @@ function ProjectKeySettings({ value, editing, setEditing, save, removal, audioIn
   </section>;
 }
 
-export function Settings({ send, settings, change, visible, audioInUse, onRecording, devices, busy, refresh, saveLanguages, demo }: {
+export function Settings({ send, settings, change, visible, audioInUse, onRecording, devices, busy, refresh, demo }: {
   send: Send; settings: SavedSettings; change: (update: Partial<SavedSettings>) => void;
   visible: boolean; audioInUse: boolean; onRecording: (active: boolean) => void;
-  devices: Devices; busy: boolean; refresh: () => void; saveLanguages: (languages: Languages) => void;
+  devices: Devices; busy: boolean; refresh: () => void;
   demo: boolean;
 }) {
   const [editor, setEditor] = useState<"project" | "organization" | null>(null);
@@ -126,6 +130,7 @@ export function Settings({ send, settings, change, visible, audioInUse, onRecord
   const [catalogError, setCatalogError] = useState("");
   const [selected, setSelected] = useState(settings.outgoingVoice ?? "");
   const [savingVoice, setSavingVoice] = useState(false);
+  const [cloneOpen, setCloneOpen] = useState(false);
   const catalog = useRef(0);
   const projectRemoval = useKeyRemoval("project API key", async () => {
     await send({ action: "remove_project_key" });
@@ -202,22 +207,15 @@ export function Settings({ send, settings, change, visible, audioInUse, onRecord
   ];
 
   return (
-    <div className="frame frame--settings" data-ui="settings-screen">
-      <section className="primary-pane" aria-labelledby="settings-title">
-        <header className="panel-header">
-          <div>
-            <h1 id="settings-title">Settings</h1>
-            <p className="muted">Manage Zoom audio, API keys, credit, and your outgoing voice.</p>
-            {demo && <p className="muted">Browser demo. Use the desktop app for live audio and credentials.</p>}
-          </div>
-        </header>
-        <div className="settings-fields" role="region" aria-label="Settings controls" tabIndex={0}>
-          <ZoomAudioSettings settings={settings} devices={devices} change={change} saveLanguages={saveLanguages}
+    <div data-ui="settings-screen">
+      <section className="primary-pane" aria-label="Settings controls">
+        {demo && <p className="muted settings-notice">Browser demo. Use the desktop app for live audio and credentials.</p>}
+        <div className="settings-fields">
+          <ZoomAudioSettings settings={settings} devices={devices} change={change}
             busy={busy} audioInUse={audioInUse} refresh={refresh} />
           <ProjectKeySettings value={settings.projectKey} editing={editor === "project"}
             setEditing={editing => setEditor(editing ? "project" : null)} save={saveProject} removal={projectRemoval} audioInUse={audioInUse} />
-          <section className="settings-group" aria-labelledby="credit-title" data-ui="organization-credit">
-            <h2 className="label-heading" id="credit-title">{organizationKeyTitle}</h2>
+          <section className="settings-group" aria-label={organizationKeyTitle} data-ui="organization-credit">
             {editor === "organization" ? <KeyEditor id="organization-key-editor" label={organizationKeyTitle}
               prefix="snx_org_" close={() => setEditor(null)} save={saveBalance} /> :
               <KeyStatusRow id="saved-organization-key" label={organizationKeyTitle} positive={Boolean(balance && !balance.exhausted)}
@@ -234,15 +232,16 @@ export function Settings({ send, settings, change, visible, audioInUse, onRecord
                 value={Math.max(0, balance.available)} max={balance.available + balance.used} />}
             {balanceError && <p className="error" role="alert">{balanceError}</p>}
           </section>
-          <section className="settings-group voice-catalog" aria-labelledby="outgoing-voice-title" aria-busy={loading}>
-            <h2 id="outgoing-voice-title" className="label-heading">{outgoingVoiceTitle}</h2>
+          <section className="settings-group voice-catalog" aria-label={outgoingVoiceTitle} aria-busy={loading}>
             <div className="field-action outgoing-voice-row settings-control-row">
-              <Picker id="outgoing-voice" label={outgoingVoiceTitle} labelledBy="outgoing-voice-title" value={selected} options={options}
+              <Picker id="outgoing-voice" label={outgoingVoiceTitle} value={selected} options={options}
                 disabled={!settings.projectKey || savingVoice} onChange={setSelected} />
               {selected !== (settings.outgoingVoice ?? "") && (voice?.status === "ready" || !selected) &&
                 <button data-ui="use-voice" disabled={savingVoice} onClick={() => void saveVoice()}>Use voice</button>}
               <RefreshButton id="refresh-voices" label="Refresh voices" disabled={!settings.projectKey || loading}
                 onClick={() => void refreshVoices()} />
+              <button type="button" className="icon-button" aria-label="Open clone voice" title="Clone voice" aria-haspopup="dialog"
+                onClick={() => setCloneOpen(true)}><span className="plus-mark" aria-hidden="true" /></button>
             </div>
             {catalogStatus && <p className="muted" role="status">{catalogStatus}</p>}
             {catalogError && <p className="error" role="alert">{catalogError}</p>}
@@ -250,7 +249,8 @@ export function Settings({ send, settings, change, visible, audioInUse, onRecord
         </div>
       </section>
       <CloneVoice send={send} enabled={Boolean(settings.projectKey)} loading={loading} audioInUse={audioInUse} onRecording={onRecording}
-        visible={visible} input={settings.preview.input} language={settings.languages.native} onClone={(voice) => {
+        open={visible && cloneOpen} close={() => setCloneOpen(false)} input={settings.zoom.microphone}
+        language={settings.languages.native} onClone={(voice) => {
           setVoices((current) => [voice, ...current.filter((item) => item.id !== voice.id)]);
           setSelected(voice.id);
         }} />
@@ -258,8 +258,8 @@ export function Settings({ send, settings, change, visible, audioInUse, onRecord
   );
 }
 
-function CloneVoice({ send, enabled, loading, audioInUse, visible, input, language, onClone, onRecording }: {
-  send: Send; enabled: boolean; loading: boolean; audioInUse: boolean; visible: boolean; input: string; language: string;
+function CloneVoice({ send, enabled, loading, audioInUse, open, close, input, language, onClone, onRecording }: {
+  send: Send; enabled: boolean; loading: boolean; audioInUse: boolean; open: boolean; close: () => void; input: string; language: string;
   onClone: (voice: Voice) => void; onRecording: (active: boolean) => void;
 }) {
   const [name, setName] = useState("");
@@ -269,6 +269,15 @@ function CloneVoice({ send, enabled, loading, audioInUse, visible, input, langua
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [error, setError] = useState(false);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const dialogHeading = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (open && dialog && !dialog.open) {
+      dialog.showModal();
+      dialogHeading.current?.focus({ preventScroll: true });
+    } else if (!open && dialog?.open) dialog.close();
+  }, [open]);
   const disabled = !enabled || busy;
   const voiceName = name.trim();
   const sampleStatus = sample?.name || (audioInUse ? "Stop active audio before recording, or choose a sample." : "");
@@ -283,60 +292,65 @@ function CloneVoice({ send, enabled, loading, audioInUse, visible, input, langua
     finally { setBusy(false); }
   }
   return (
-    <aside className="secondary-pane" aria-labelledby="clone-title" data-ui="clone-voice">
-      <header className="panel-header">
-        <div>
-          <h2 id="clone-title" className="panel-title">Clone voice</h2>
-          <p className="muted">Record or choose a sample to clone your voice.</p>
-        </div>
+    <dialog ref={dialogRef} className="settings-dialog clone-dialog" aria-labelledby="clone-title" data-ui="clone-voice"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy && !recording) close();
+      }}>
+      <header className="settings-dialog-header">
+        <h2 id="clone-title" ref={dialogHeading} tabIndex={-1}>Clone voice</h2>
+        <button type="button" className="chrome-button" aria-label="Close clone voice" title="Close"
+          disabled={busy || recording} onClick={close}><span className="close-mark" aria-hidden="true" /></button>
       </header>
-      <label className="field" htmlFor="voice-name">
-        New voice name
-        <input id="voice-name" data-ui="voice-name" value={name} disabled={disabled || recording}
-          onChange={(event) => {
-            const allowed = event.target.value.normalize("NFC").replace(/[^\p{L} ]/gu, "");
-            setName(Array.from(allowed).slice(0, 10).join(""));
-          }} />
-      </label>
-      <div className="actions clone-actions">
-        {recording ? <>
-          <button className="icon-button" data-ui="stop-recording" aria-label="Stop recording" title="Stop recording"
-            disabled={busy} onClick={() => void run(async () => {
-            try { setSample({ name: await send({ action: "finish_recording" }), recorded: true }); }
-            finally { updateRecording(false); }
-          })}><span className="stop-icon" aria-hidden="true" /></button>
-          <button disabled={busy} onClick={() => void run(async () => {
-            await send({ action: "cancel_recording" }); updateRecording(false);
-          })}>Cancel</button>
-        </> : <>
-          <button className="primary icon-button" data-ui="record-sample" aria-label="Record sample" title="Record sample"
-            disabled={disabled || audioInUse || !voiceName} onClick={() => void run(async () => {
-            await send({ action: "start_recording", input: input || null }); updateRecording(true);
-          })}><img src={mic} alt="" /></button>
-          <button className="icon-button" data-ui="choose-audio" aria-label="Choose an MP3 or other audio file"
-            title="Choose an MP3 or other audio file" disabled={disabled} onClick={() => void run(async () => {
-            const file = await send({ action: "choose_audio" });
-            if (file) setSample({ name: file, recorded: false });
-          })}><img src={upload} alt="" /></button>
-          <SamplePlayback send={send} disabled={!visible || busy || audioInUse || !sample?.recorded}
-            onError={setPlaybackError} />
-          <button className="primary" data-ui="submit-clone" disabled={disabled || loading || !sample || !voiceName}
-            onClick={() => void run(async () => {
-              const voice = await send({ action: "clone_voice", name: voiceName });
-              onClone(voice);
-              setSample(undefined);
-              setName("");
-              setFeedback(voice.status === "ready" ? "Voice created. Choose Use voice to apply it." : "Voice created. Refresh voices to check its status.");
-            })}>Clone voice</button>
-        </>}
+      <div className="settings-dialog-body clone-dialog-body">
+        <label className="field field--inset" htmlFor="voice-name">
+          <span>New voice name</span>
+          <input id="voice-name" data-ui="voice-name" value={name} disabled={disabled || recording}
+            onChange={(event) => {
+              const allowed = event.target.value.normalize("NFC").replace(/[^\p{L} ]/gu, "");
+              setName(Array.from(allowed).slice(0, 10).join(""));
+            }} />
+        </label>
+        <div className="actions clone-actions">
+          {recording ? <>
+            <button className="icon-button" data-ui="stop-recording" aria-label="Stop recording" title="Stop recording"
+              disabled={busy} onClick={() => void run(async () => {
+              try { setSample({ name: await send({ action: "finish_recording" }), recorded: true }); }
+              finally { updateRecording(false); }
+            })}><span className="stop-icon" aria-hidden="true" /></button>
+            <button disabled={busy} onClick={() => void run(async () => {
+              await send({ action: "cancel_recording" }); updateRecording(false);
+            })}>Cancel</button>
+          </> : <>
+            <button className="primary icon-button" data-ui="record-sample" aria-label="Record sample" title="Record sample"
+              disabled={disabled || audioInUse || !voiceName} onClick={() => void run(async () => {
+              await send({ action: "start_recording", input: input || null }); updateRecording(true);
+            })}><img src={mic} alt="" /></button>
+            <button className="icon-button" data-ui="choose-audio" aria-label="Choose an MP3 or other audio file"
+              title="Choose an MP3 or other audio file" disabled={disabled} onClick={() => void run(async () => {
+              const file = await send({ action: "choose_audio" });
+              if (file) setSample({ name: file, recorded: false });
+            })}><img src={upload} alt="" /></button>
+            <SamplePlayback send={send} disabled={!open || busy || audioInUse || !sample?.recorded}
+              onError={setPlaybackError} />
+            <button className="primary" data-ui="submit-clone" disabled={disabled || loading || !sample || !voiceName}
+              onClick={() => void run(async () => {
+                const voice = await send({ action: "clone_voice", name: voiceName });
+                onClone(voice);
+                setSample(undefined);
+                setName("");
+                setFeedback(voice.status === "ready" ? "Voice created. Choose Use voice to apply it." : "Voice created. Refresh voices to check its status.");
+              })}>Clone voice</button>
+          </>}
+        </div>
+        {(voiceName || recording) && <section className="reading-sample" aria-labelledby="reading-title">
+          <h3 id="reading-title">Read aloud</h3>
+          <p lang={readingSamples[language] ? language : "en"}>{readingSamples[language] ?? readingSamples.en}</p>
+        </section>}
+        {!recording && sampleStatus && <p className="muted" role="status">{sampleStatus}</p>}
+        {playbackError && <p className="error" role="alert">{playbackError}</p>}
+        {feedback && <p className={error ? "error" : "positive"} role={error ? "alert" : "status"}>{feedback}</p>}
       </div>
-      {(voiceName || recording) && <section className="reading-sample" aria-labelledby="reading-title">
-        <h3 id="reading-title">Read aloud</h3>
-        <p lang={readingSamples[language] ? language : "en"}>{readingSamples[language] ?? readingSamples.en}</p>
-      </section>}
-      {!recording && sampleStatus && <p className="muted" role="status">{sampleStatus}</p>}
-      {playbackError && <p className="error" role="alert">{playbackError}</p>}
-      {feedback && <p className={error ? "error" : "positive"} role={error ? "alert" : "status"}>{feedback}</p>}
-    </aside>
+    </dialog>
   );
 }

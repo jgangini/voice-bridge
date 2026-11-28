@@ -151,7 +151,7 @@ async fn accept_audio(
     upgrade
         .max_frame_size(relay::MAX_FRAME)
         .max_message_size(relay::MAX_FRAME)
-        .on_upgrade(move |socket| async move {
+        .on_upgrade(move |mut socket| async move {
             let _slot = slot;
             let result = async {
                 let voice = session_voice(outgoing, &settings.secrets, &direction.voice).await?;
@@ -165,7 +165,7 @@ async fn accept_audio(
                 let (key, voice) = (&key, &voice);
                 let ca_path = ca_path.as_path();
                 relay::run(
-                    socket,
+                    &mut socket,
                     preferences,
                     delivery,
                     |languages, rate, input, output| async move {
@@ -177,6 +177,7 @@ async fn accept_audio(
             }
             .await;
             if let Err(error) = result {
+                // Publish the failure before dropping the socket wakes the desktop host.
                 eprintln!("Audio session closed: {error}");
                 let mut failures = direction.failures.lock().unwrap();
                 failures.0 += 1;

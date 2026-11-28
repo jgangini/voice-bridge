@@ -1,0 +1,13 @@
+{
+  "identifier": "settings",
+  "description": "The local Settings window manages audio preferences and voice settings.",
+  "local": true,
+  "windows": ["settings"],
+  "permissions": [
+    "allow-voice-bridge",
+    "allow-preview-voice-sample",
+    "allow-settings-window",
+    "core:window:allow-start-dragging",
+    "core:window:allow-close"
+  ]
+}

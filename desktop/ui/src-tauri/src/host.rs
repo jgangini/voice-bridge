@@ -76,7 +76,7 @@ impl Cable {
         unsafe {
             let raw = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
             if raw.is_null() {
-                return Err(format!("Could not reserve {} for Zoom audio.", self.0));
+                return Err(format!("Could not reserve {} for meeting audio.", self.0));
             }
             let already_reserved = GetLastError() == ERROR_ALREADY_EXISTS;
             let reservation = OwnedHandle::from_raw_handle(raw);
@@ -115,34 +115,21 @@ impl Devices {
 
     fn zoom_cables(
         &self,
-        outgoing: &Selection,
+        outgoing: Option<&Selection>,
         incoming: Option<&Selection>,
-    ) -> Result<(Cable, Option<Cable>), String> {
-        self.check_route(outgoing)?;
-        if Cable::of(&outgoing.input).is_some() {
-            return Err("Choose a physical microphone for your voice.".into());
-        }
-        let send = Cable::of(&outgoing.output)
-            .ok_or("Choose a VB-CABLE playback device for your voice.")?;
-        if !self
-            .inputs
-            .iter()
-            .any(|device| Cable::of(&device.name) == Some(send))
-        {
-            return Err(
-                "Windows could not find the Zoom microphone end of your voice cable.".into(),
-            );
-        }
+    ) -> Result<(Option<Cable>, Option<Cable>), String> {
+        let send = outgoing.map(|route| self.outgoing_cable(route)).transpose()?;
         let Some(incoming) = incoming else {
-            return Ok((send, None));
+            return send.map(|cable| (Some(cable), None))
+                .ok_or_else(|| "Choose at least one meeting audio translation route.".into());
         };
         self.check_route(incoming)?;
         if Cable::of(&incoming.output).is_some() {
             return Err("Choose physical headphones for translated meeting audio.".into());
         }
         let listen = Cable::of(&incoming.input)
-            .ok_or("Choose a second VB-CABLE device for meeting audio.")?;
-        if send == listen {
+            .ok_or("Choose a VB-CABLE recording device for meeting audio.")?;
+        if send == Some(listen) {
             return Err("Your voice and meeting audio need different virtual cables.".into());
         }
         if !self
@@ -151,10 +138,22 @@ impl Devices {
             .any(|device| Cable::of(&device.name) == Some(listen))
         {
             return Err(
-                "Windows could not find the Zoom speaker end of the meeting audio cable.".into(),
+                "Windows could not find the playback end of the meeting audio cable.".into(),
             );
         }
         Ok((send, Some(listen)))
+    }
+
+    fn outgoing_cable(&self, route: &Selection) -> Result<Cable, String> {
+        self.check_route(route)?;
+        if Cable::of(&route.input).is_some() {
+            return Err("Choose a physical microphone for your voice.".into());
+        }
+        let send = Cable::of(&route.output).ok_or("Choose a VB-CABLE playback device for your voice.")?;
+        if !self.inputs.iter().any(|device| Cable::of(&device.name) == Some(send)) {
+            return Err("Windows could not find the recording end of your voice cable.".into());
+        }
+        Ok(send)
     }
 }
 
@@ -199,6 +198,16 @@ fn script(path: &Path) -> Command {
 }
 
 impl Project {
+    pub fn browser_development() -> Result<Self, String> {
+        let local = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or("Could not locate the Windows user profile.")?;
+        Self::from_executable(
+            &local.join("Programs/VoiceBridge/bin/soniox-voice-bridge-ui.exe"),
+        )
+    }
+
     pub fn locate() -> Result<Self, String> {
         let exe = env::current_exe().map_err(|e| e.to_string())?;
         Self::from_executable(&exe)
@@ -517,17 +526,18 @@ impl Project {
 
     pub fn start_zoom(
         &self,
-        outgoing: &Selection,
+        outgoing: Option<&Selection>,
         incoming: Option<&Selection>,
     ) -> Result<ZoomSession, String> {
         let (send, listen) = self.devices()?.zoom_cables(outgoing, incoming)?;
-        let voice_cable = send.reserve()?;
+        let voice_cable = send.map(Cable::reserve).transpose()?;
         let meeting_cable = listen.map(Cable::reserve).transpose()?;
         let (engine, ready) = self.engine(true)?;
-        let baseline = ready.zoom_baseline(incoming.is_some())?;
-        let mut outgoing = self
-            .start_audio(outgoing, false, engine.endpoint)
-            .map_err(|error| format!("Could not start your microphone: {error}"))?;
+        let baseline = ready.zoom_baseline(outgoing.is_some(), incoming.is_some())?;
+        let mut outgoing = outgoing
+            .map(|selection| self.start_audio(selection, false, engine.endpoint)
+                .map_err(|error| format!("Could not start your microphone: {error}")))
+            .transpose()?;
         let mut incoming = incoming
             .map(|selection| {
                 self.start_audio(selection, true, engine.endpoint)
@@ -544,7 +554,7 @@ impl Project {
             {
                 return Err(error);
             }
-            if current.routes_connected(incoming.is_some()) {
+            if current.routes_connected(outgoing.is_some(), incoming.is_some()) {
                 return Ok(ZoomSession {
                     outgoing,
                     incoming,
@@ -652,6 +662,7 @@ impl Project {
         let engine = format!("ws://127.0.0.1:{}/ws/{route}", endpoint.port());
         AudioProcess::spawn(
             quiet(&self.pilot)
+                .stderr(Stdio::piped())
                 .args([
                     "--headless",
                     "--engine",
@@ -704,6 +715,47 @@ impl AudioProcess {
     fn stopped(&mut self) -> bool {
         !matches!(self.child.try_wait(), Ok(None))
     }
+
+    fn audio_error(&mut self, fallback: &str) -> Option<String> {
+        match self.child.try_wait() {
+            Ok(None) => return None,
+            Err(_) => return Some(fallback.into()),
+            Ok(Some(_)) => {}
+        }
+        let mut details = String::new();
+        if let Some(stream) = self.child.stderr.take() {
+            let _ = stream.take(1024).read_to_string(&mut details);
+        }
+        Some(audio_host_error_message(&details).unwrap_or(fallback).into())
+    }
+}
+
+fn audio_host_error_message(details: &str) -> Option<&'static str> {
+    let details = details.to_ascii_lowercase();
+    let input = details.contains("input device");
+    let playback = details.contains("playback device");
+    if details.contains("0x8889000a") {
+        return Some(if input {
+            "The input device is already in use. Close the app using it or choose another microphone."
+        } else if playback {
+            "The playback device is already in use. Free the selected audio output or choose another one."
+        } else {
+            "An audio device is already in use. Check the selected input and output devices."
+        });
+    }
+    if details.contains("microphone queue overflow") {
+        return Some("Audio processing fell behind. Press Start to retry.");
+    }
+    if input || details.contains("microphone closed") {
+        return Some("Audio capture failed. Check the selected input device in Windows and press Start.");
+    }
+    if playback {
+        return Some("Audio playback failed. Check the selected output device in Windows and press Start.");
+    }
+    if details.contains("local audio engine") {
+        return Some("The connection to the local audio engine ended. Press Start to reconnect.");
+    }
+    None
 }
 
 impl Drop for AudioProcess {
@@ -754,20 +806,18 @@ impl Preview {
             .error()
             .or_else(|| self.engine.error())
             .or_else(|| {
-                self.audio.stopped().then(|| {
-                    "The audio host stopped. Check that both devices are connected, then try again."
-                        .into()
-                })
+                self.audio.audio_error("The audio host stopped. Check that both devices are connected, then try again.")
+                    .map(|error| self.monitor.failure_on_host_exit().unwrap_or(error))
             })
     }
 }
 
 pub struct ZoomSession {
-    outgoing: AudioProcess,
+    outgoing: Option<AudioProcess>,
     incoming: Option<AudioProcess>,
     monitor: health::Monitor,
     engine: EngineSession,
-    _voice_cable: OwnedHandle,
+    _voice_cable: Option<OwnedHandle>,
     _meeting_cable: Option<OwnedHandle>,
 }
 
@@ -776,30 +826,71 @@ impl ZoomSession {
         self.monitor
             .error()
             .or_else(|| self.engine.error())
-            .or_else(|| zoom_host_error(&mut self.outgoing, &mut self.incoming))
+            .or_else(|| {
+                zoom_host_error(&mut self.outgoing, &mut self.incoming)
+                    .map(|error| self.monitor.failure_on_host_exit().unwrap_or(error))
+            })
     }
 }
 
 fn zoom_host_error(
-    outgoing: &mut AudioProcess,
+    outgoing: &mut Option<AudioProcess>,
     incoming: &mut Option<AudioProcess>,
 ) -> Option<String> {
-    if outgoing.stopped() {
-        Some("Your microphone stopped. Reconnect it and press Start.".into())
-    } else if incoming.as_mut().is_some_and(AudioProcess::stopped) {
-        Some(
-            "Meeting audio stopped. Check the virtual cable and headphones, then press Start."
-                .into(),
-        )
-    } else {
-        None
-    }
+    outgoing.as_mut().and_then(|audio| {
+        audio.audio_error("Outgoing audio stopped. Check the selected input and output devices and press Start.")
+    })
+        .or_else(|| incoming.as_mut().and_then(|audio| {
+            audio.audio_error("Meeting audio stopped. Check the virtual cable and headphones, then press Start.")
+        }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_busy_windows_audio_device_reports_which_side_failed() {
+        let playback = "Error: Could not open the playback device\n\nCaused by:\n    A backend-specific error has occurred: 0x8889000A\n";
+        let microphone = "Error: Could not open the input device\n\nCaused by:\n    A backend-specific error has occurred: 0x8889000a\n";
+        assert!(
+            audio_host_error_message(playback)
+                .unwrap()
+                .starts_with("The playback device")
+        );
+        assert!(
+            audio_host_error_message(microphone)
+                .unwrap()
+                .starts_with("The input device")
+        );
+        assert!(audio_host_error_message("Error: Connection refused").is_none());
+    }
+
+    #[test]
+    fn zoom_host_distinguishes_device_callbacks_from_a_closed_engine_stream() {
+        for (details, message_prefix) in [
+            (
+                "Error: Audio device stopped: Input device stopped: device invalidated",
+                "Audio capture failed.",
+            ),
+            (
+                "Error: Audio device stopped: Playback device stopped: device invalidated",
+                "Audio playback failed.",
+            ),
+            (
+                "Error: The local audio engine closed the stream",
+                "The connection to the local audio engine ended.",
+            ),
+            (
+                "Error: Audio device stopped: Microphone queue overflow",
+                "Audio processing fell behind.",
+            ),
+        ] {
+            assert!(audio_host_error_message(details).unwrap().starts_with(message_prefix));
+        }
+        assert!(audio_host_error_message("").is_none());
+    }
 
     #[test]
     fn bundled_layout_requires_both_local_executables() {
@@ -902,24 +993,26 @@ mod tests {
             output: "USB Headphones".into(),
         };
         assert_eq!(
-            devices.zoom_cables(&outgoing, Some(&incoming)),
-            Ok((Cable("CABLE"), Some(Cable("CABLE-A"))))
+            devices.zoom_cables(Some(&outgoing), Some(&incoming)),
+            Ok((Some(Cable("CABLE")), Some(Cable("CABLE-A"))))
         );
         incoming.input = "CABLE Output".into();
         assert!(
             devices
-                .zoom_cables(&outgoing, Some(&incoming))
+                .zoom_cables(Some(&outgoing), Some(&incoming))
                 .unwrap_err()
                 .contains("different virtual cables")
         );
         assert_eq!(
-            devices.zoom_cables(&outgoing, None),
-            Ok((Cable("CABLE"), None))
+            devices.zoom_cables(Some(&outgoing), None),
+            Ok((Some(Cable("CABLE")), None))
         );
+        assert_eq!(devices.zoom_cables(None, Some(&incoming)), Ok((None, Some(Cable("CABLE")))));
+        assert!(devices.zoom_cables(None, None).is_err());
         outgoing.input = "Desk".into();
         assert!(
             devices
-                .zoom_cables(&outgoing, None)
+                .zoom_cables(Some(&outgoing), None)
                 .unwrap_err()
                 .contains("not found")
         );
@@ -927,13 +1020,13 @@ mod tests {
         devices.inputs.insert(0, device("Other Desk Microphone"));
         devices.inputs.insert(0, device("desk microphone"));
         assert_eq!(
-            devices.zoom_cables(&outgoing, None),
-            Ok((Cable("CABLE"), None))
+            devices.zoom_cables(Some(&outgoing), None),
+            Ok((Some(Cable("CABLE")), None))
         );
         devices.inputs.insert(0, device("Desk Microphone"));
         assert!(
             devices
-                .zoom_cables(&outgoing, None)
+                .zoom_cables(Some(&outgoing), None)
                 .unwrap_err()
                 .contains("unambiguously")
         );
@@ -941,7 +1034,7 @@ mod tests {
         devices.outputs[1].sample_rate = Some(44100);
         assert!(
             devices
-                .zoom_cables(&outgoing, None)
+                .zoom_cables(Some(&outgoing), None)
                 .unwrap_err()
                 .contains("48,000 Hz")
         );

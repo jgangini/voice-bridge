@@ -1,8 +1,10 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 import tauri from "./src-tauri/tauri.conf.json";
+import { browserBridge } from "./browserBridge";
 
 export default defineConfig(({ mode }) => ({
+  plugins: mode === "arko-live" ? [browserBridge()] : [],
   publicDir: false,
   esbuild: { jsx: "automatic" },
   envDir: false,

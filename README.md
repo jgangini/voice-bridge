@@ -4,7 +4,7 @@
 
 <h3 align="center">Voice Bridge</h3>
 
-<p align="center">Transcribe tu micrófono en tiempo real, escucha tu voz traducida o envía la traducción a una reunión de Zoom.</p>
+<p align="center">Escucha tu voz traducida y traduce reuniones en tiempo real desde Windows.</p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/Licencia-MIT-165D63?style=flat-square" alt="Licencia MIT del código propio"></a>
@@ -21,14 +21,14 @@
 
 <p align="center">
   <a href="#instalación-en-windows">Inicio rápido</a> ·
-  <a href="docs/tutorial.md">Transcripción y Zoom</a> ·
+  <a href="docs/tutorial.md">Traducción en reuniones</a> ·
   <a href="docs/architecture.md">Arquitectura</a> ·
   <a href="docs/testing.md">Pruebas</a>
 </p>
 
 ## Instalación en Windows
 
-Descarga el instalador x64 de la [página de versiones](https://github.com/jgangini/voice-bridge/releases) y abre **Voice Bridge** desde Inicio. Necesitas WebView2, un micrófono y una clave de proyecto de Soniox. Para transcribir, guarda tu clave en **Settings**, abre **Transcription** y pulsa **Start transcription**. Para escuchar la voz traducida, usa auriculares y la pestaña **Preview**. Solo la integración de audio con Zoom requiere cables virtuales.
+Descarga [VoiceBridge-Setup-x64.exe](https://github.com/jgangini/voice-bridge/releases/latest/download/VoiceBridge-Setup-x64.exe) y abre **Voice Bridge** desde Inicio. Necesitas WebView2, un micrófono y una clave de proyecto de Soniox. Guarda tu clave en **Settings** y abre **Preview** para escuchar tu voz traducida en los auriculares. Para traducir en **Meetings**, usa VB-CABLE con una aplicación que permita elegir micrófono y altavoz, como Zoom.
 
 ## Compilar desde el código
 
@@ -42,11 +42,11 @@ cd ../..
 ./scripts/build-package.ps1
 ```
 
-Los artefactos quedan en `target/distribution/`. Para explorar la interfaz con datos de ejemplo, ejecuta `npm run dev` desde `desktop/ui` y abre [la vista de desarrollo](http://127.0.0.1:5184/).
+Los artefactos quedan en `target/distribution/`. Con Voice Bridge instalado en Windows, ejecuta `npm run dev` desde `desktop/ui` y abre [la vista de desarrollo](http://127.0.0.1:5184/) para probar con tus dispositivos reales.
 
 ## Documentación
 
-- [Tutorial de transcripción y traducción](docs/tutorial.md)
+- [Tutorial de traducción en reuniones](docs/tutorial.md)
 - [Arquitectura y rutas de audio](docs/architecture.md)
 - [Compilación y pruebas](docs/testing.md)
 - [Licencias de terceros](docs/third-party.md)

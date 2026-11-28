@@ -9,7 +9,7 @@ export type Device = { name: string; sample_rate?: number; is_default?: boolean 
 export type Devices = { inputs: Device[]; outputs: Device[] };
 export type Voice = { id: string; name: string; status: string };
 export type Balance = { available: number; used: number; invoiced: boolean; exhausted: boolean };
-export type AudioStatus = { mode: "preview" | "zoom" | null; message: string };
+export type AudioStatus = { mode: "preview" | "zoom" | null; message: string; languages?: Languages };
 export type Settings = {
   projectKey: string | null;
   balanceKey: boolean;
@@ -27,11 +27,12 @@ type Contract = {
   save_project_key: [{ value: string }, string];
   remove_project_key: [object, null];
   save_balance_key: [{ value: string }, Balance];
-  speech_key: [object, string];
   save_voice: [{ id: string | null }, null];
-  save_languages: [{ languages: Languages }, null];
+  save_languages: [{ languages: Partial<Languages> }, Languages];
+  toggle_zoom_language: [object, Languages];
   start_preview: [{ selection: Selection }, AudioStatus];
   start_zoom: [{ setup: ZoomSetup }, AudioStatus];
+  configure_zoom_controls: [{ show: boolean; setup: ZoomSetup | null }, null];
   stop_audio: [object, AudioStatus];
   audio_status: [object, AudioStatus];
   choose_audio: [object, string | null];

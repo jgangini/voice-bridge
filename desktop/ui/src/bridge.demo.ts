@@ -1,4 +1,4 @@
-import { defaults, type AudioStatus, type Balance, type Reply, type Request, type Voice } from "./bridge";
+import { defaults, type AudioStatus, type Balance, type Languages, type Reply, type Request, type Voice } from "./bridge";
 import { readPreviewPreferences } from "./previewPreferences";
 
 const headset = "Razer Barracuda Pro 2.4";
@@ -47,10 +47,33 @@ export function demoSend(scenario: string | null = null, remember = false) {
   let status: AudioStatus = { mode: null, message: "Audio stopped" };
   let failNextCatalog = scenario === "error";
   let audio: string | null = null;
+  let lastZoomTranslation: string | undefined;
+
+  function saveLanguages(update: Partial<Languages>) {
+    const current = settings.languages;
+    const next = { ...current, ...update };
+    if (update.outgoing !== undefined) {
+      if (next.outgoing !== next.native) lastZoomTranslation = next.outgoing;
+    } else if (update.native !== undefined && lastZoomTranslation && current.outgoing === current.native) {
+      next.outgoing = next.native;
+    }
+    return settings.languages = next;
+  }
+
+  function toggleZoomLanguage() {
+    const { native, outgoing } = settings.languages;
+    if (status.mode === "preview") return settings.languages;
+    if (native !== outgoing) {
+      lastZoomTranslation = outgoing;
+      return settings.languages = { ...settings.languages, outgoing: native };
+    }
+    return lastZoomTranslation
+      ? settings.languages = { ...settings.languages, outgoing: lastZoomTranslation }
+      : settings.languages;
+  }
 
   function apply(request: Request): Reply {
     switch (request.action) {
-      case "speech_key": throw new Error("Open the desktop app for live transcription.");
       case "settings": return structuredClone(settings);
       case "devices": return {
         inputs: [headset, "USB microphone", "CABLE Output", "CABLE-A Output"].map((name) => ({ name })),
@@ -72,15 +95,17 @@ export function demoSend(scenario: string | null = null, remember = false) {
         settings.balanceKey = true;
         return balance;
       case "save_voice": settings.outgoingVoice = request.id; return null;
-      case "save_languages": settings.languages = request.languages; return null;
+      case "save_languages": return saveLanguages(request.languages);
+      case "toggle_zoom_language": return toggleZoomLanguage();
       case "start_preview":
         settings.preview = request.selection;
-        return status = { mode: "preview", message: "Preview running" };
+        return status = { mode: "preview", message: "Preview simulation running without audio" };
       case "start_zoom":
         settings.zoom = request.setup;
-        return status = { mode: "zoom", message: "Zoom audio running" };
+        return status = { mode: "zoom", message: "Meeting audio running" };
       case "stop_audio": return status = { mode: null, message: "Audio stopped" };
-      case "audio_status": return status;
+      case "audio_status": return { ...status, languages: { ...settings.languages } };
+      case "configure_zoom_controls": return null;
       case "choose_audio": return audio = "studio-sample.wav";
       case "start_recording": return null;
       case "finish_recording": return audio = "Voice sample recorded";

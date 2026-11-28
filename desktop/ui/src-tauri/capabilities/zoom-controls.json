@@ -1,0 +1,7 @@
+{
+  "identifier": "zoom-controls",
+  "description": "The floating bar can resize itself, read and change its languages, and start or stop configured Zoom audio.",
+  "local": true,
+  "windows": ["zoom-controls"],
+  "permissions": ["allow-zoom-control", "core:event:allow-listen", "core:event:allow-unlisten"]
+}

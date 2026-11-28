@@ -1,9 +1,10 @@
 use crate::host::{Preview, Project, Selection, ZoomSession};
+use crate::languages::Languages;
 use crate::model::{VoiceEntry, project_languages, to_value};
 use crate::recording::{MAX_DURATION, Recording};
 use crate::voices;
 use crate::zoom_setup::Setup;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
@@ -15,11 +16,32 @@ pub(super) enum Operation {
     StartPreview(Selection),
     StartZoom(Setup),
     StopAudio,
+    StopZoom,
     AudioStatus,
+    SaveLanguages(LanguageUpdate),
+    ToggleZoomLanguage,
     ChooseAudio(PathBuf),
     StartRecording(Option<String>),
     FinishRecording,
     CancelRecording,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LanguageUpdate {
+    pub native: Option<String>,
+    pub outgoing: Option<String>,
+    pub incoming: Option<String>,
+}
+
+impl LanguageUpdate {
+    fn apply(self, current: Languages) -> Languages {
+        Languages {
+            native: self.native.unwrap_or(current.native),
+            outgoing: self.outgoing.unwrap_or(current.outgoing),
+            incoming: self.incoming.unwrap_or(current.incoming),
+        }
+    }
 }
 
 struct Job {
@@ -52,6 +74,14 @@ impl AudioWorker {
             .try_send(Job { operation, reply })
             .map_err(|_| "The audio service is busy. Try again.")?;
         result.recv().map_err(|_| "The audio service stopped.")?
+    }
+
+    pub(super) fn queue_zoom_language_toggle(&self) {
+        let (reply, _) = mpsc::channel();
+        let _ = self.commands.try_send(Job {
+            operation: Operation::ToggleZoomLanguage,
+            reply,
+        });
     }
 
     pub(super) fn recorded_sample(&self) -> Result<Vec<u8>, String> {
@@ -122,6 +152,7 @@ impl AudioWorker {
 struct AudioSession {
     active: Option<ActiveAudio>,
     message: String,
+    last_zoom_translation: Option<String>,
     recording: Option<Recording>,
     automatic_finish: Option<Result<NamedTempFile, String>>,
 }
@@ -222,12 +253,18 @@ impl AudioSession {
     ) -> Result<Value, String> {
         match operation {
             Operation::StartPreview(selection) => self.start_preview(project, selection),
-            Operation::StartZoom(setup) => self.start_zoom(project, setup),
+            Operation::StartZoom(setup) => self
+                .start_zoom(project, setup)
+                .inspect_err(|error| self.message.clone_from(error)),
             Operation::StopAudio => {
                 self.active = None;
                 self.message = "Audio stopped".into();
                 to_value(self.status())
             }
+            Operation::StopZoom if !matches!(self.active, Some(ActiveAudio::Zoom(_))) => {
+                to_value(self.status())
+            }
+            Operation::StopZoom => self.handle(project, samples, Operation::StopAudio),
             Operation::AudioStatus => {
                 if let Some(error) = self.active.as_mut().and_then(ActiveAudio::error) {
                     self.active = None;
@@ -235,6 +272,8 @@ impl AudioSession {
                 }
                 to_value(self.status())
             }
+            Operation::SaveLanguages(update) => self.save_languages(project, update),
+            Operation::ToggleZoomLanguage => self.toggle_zoom_language(project),
             Operation::ChooseAudio(path) => {
                 let name = path
                     .file_name()
@@ -268,6 +307,50 @@ impl AudioSession {
         }
     }
 
+    fn save_languages(
+        &mut self,
+        project: &Project,
+        update: LanguageUpdate,
+    ) -> Result<Value, String> {
+        let current = project_languages(project)?;
+        let remember = update.outgoing.is_some();
+        let follow_spoken = !remember
+            && update.native.is_some()
+            && current.native == current.outgoing
+            && self.last_zoom_translation.is_some();
+        let mut languages = update.apply(current);
+        if follow_spoken {
+            languages.outgoing.clone_from(&languages.native);
+        }
+        project.store_languages(&languages)?;
+        if remember && languages.outgoing != languages.native {
+            self.last_zoom_translation = Some(languages.outgoing.clone());
+        }
+        to_value(languages)
+    }
+
+    fn toggle_zoom_language(&mut self, project: &Project) -> Result<Value, String> {
+        let mut languages = project_languages(project)?;
+        if self.recording.is_some() || matches!(self.active, Some(ActiveAudio::Preview(_))) {
+            return to_value(languages);
+        }
+        let current_translation =
+            (languages.outgoing != languages.native).then(|| languages.outgoing.clone());
+        let target = if current_translation.is_some() {
+            Some(languages.native.clone())
+        } else {
+            self.last_zoom_translation.clone()
+        };
+        if let Some(target) = target.filter(|target| *target != languages.outgoing) {
+            languages.outgoing = target;
+            project.store_languages(&languages)?;
+            if let Some(previous) = current_translation {
+                self.last_zoom_translation = Some(previous);
+            }
+        }
+        to_value(languages)
+    }
+
     fn ensure_audio_idle(&self) -> Result<(), String> {
         if self.active.is_some() || self.recording.is_some() {
             Err("Stop the active audio session or recording first.".into())
@@ -288,6 +371,12 @@ impl AudioSession {
     fn start_preview(&mut self, project: &Project, selection: Selection) -> Result<Value, String> {
         self.prepare_audio(project)?;
         let prepared = project.prepare(&selection)?;
+        let installed = project.is_installed();
+        if let Some(mut setup) = Setup::load(installed)
+            && setup.update_physical_devices(&selection)
+        {
+            setup.save(installed)?;
+        }
         let preview = project
             .start(&selection, prepared)
             .map_err(|error| format!("Could not start the audio host: {error}"))?;
@@ -300,12 +389,12 @@ impl AudioSession {
         self.ensure_audio_idle()?;
         let (outgoing, incoming) = setup
             .routes(&project.devices()?)
-            .ok_or("Choose connected devices and separate virtual cables for Zoom.")?;
+            .ok_or("Choose connected devices and at least one translation route. Use separate cables for two-way translation.")?;
         self.prepare_audio(project)?;
         setup.save(project.is_installed())?;
-        let zoom = project.start_zoom(&outgoing, incoming.as_ref())?;
+        let zoom = project.start_zoom(outgoing.as_ref(), incoming.as_ref())?;
         self.active = Some(ActiveAudio::Zoom(zoom));
-        self.message = "Zoom audio is running.".into();
+        self.message = "Meeting audio is running.".into();
         to_value(self.status())
     }
 
@@ -367,6 +456,80 @@ mod tests {
         session.automatic_finish = Some(Ok(accepted));
         session.save_recording(&samples).unwrap();
         assert_eq!(selected_path(), accepted_path);
+    }
+
+    #[test]
+    fn outgoing_language_edit_preserves_the_other_saved_languages() {
+        let languages = Languages {
+            native: "pt".into(),
+            outgoing: "en".into(),
+            incoming: "fr".into(),
+        };
+        let changed = LanguageUpdate {
+            outgoing: Some("de".into()),
+            ..Default::default()
+        }
+        .apply(languages);
+        assert_eq!(changed.native, "pt");
+        assert_eq!(changed.outgoing, "de");
+        assert_eq!(changed.incoming, "fr");
+    }
+
+    #[test]
+    fn zoom_shortcut_restores_the_most_recent_translation_and_preserves_incoming() {
+        const CHILD: &str = "VOICE_BRIDGE_SHORTCUT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let project = Project::locate().unwrap();
+            let audio = AudioWorker::new(Ok(project.clone()));
+            let toggle = || audio.request(Operation::ToggleZoomLanguage).unwrap();
+            let save = |native, outgoing| {
+                audio
+                    .request(Operation::SaveLanguages(LanguageUpdate {
+                        native,
+                        outgoing,
+                        ..Default::default()
+                    }))
+                    .unwrap()
+            };
+            assert_eq!(toggle()["outgoing"], "es");
+            assert_eq!(toggle()["outgoing"], "en");
+            save(None, Some("pt".into()));
+            assert_eq!(toggle()["outgoing"], "es");
+            assert_eq!(toggle()["outgoing"], "pt");
+            assert_eq!(toggle()["outgoing"], "es");
+            assert_eq!(save(Some("de".into()), None)["outgoing"], "de");
+            assert_eq!(toggle()["outgoing"], "pt");
+            assert_eq!(
+                project.saved_languages().unwrap().unwrap(),
+                Languages {
+                    native: "de".into(),
+                    outgoing: "pt".into(),
+                    incoming: "fr".into()
+                }
+            );
+            return;
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let scripts = fixture.path().join("scripts");
+        let secrets = fixture.path().join(".secrets");
+        std::fs::create_dir(&scripts).unwrap();
+        std::fs::create_dir(&secrets).unwrap();
+        for name in ["set-key.ps1", "start-audio.ps1"] {
+            std::fs::write(scripts.join(name), []).unwrap();
+        }
+        std::fs::write(
+            secrets.join("languages.json"),
+            br#"{"native":"es","outgoing":"en","incoming":"fr"}"#,
+        )
+        .unwrap();
+        let child_status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .env("SONIOX_BRIDGE_ROOT", fixture.path())
+            .status()
+            .unwrap();
+        assert!(child_status.success());
     }
 
     #[test]

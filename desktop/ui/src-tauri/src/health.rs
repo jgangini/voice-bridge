@@ -102,10 +102,10 @@ impl Health {
         })
     }
 
-    pub fn zoom_baseline(&self, incoming: bool) -> Result<Baseline, String> {
-        if self.outgoing_active == Some(true) || (incoming && self.incoming_active == Some(true)) {
+    pub fn zoom_baseline(&self, outgoing: bool, incoming: bool) -> Result<Baseline, String> {
+        if (outgoing && self.outgoing_active == Some(true)) || (incoming && self.incoming_active == Some(true)) {
             return Err(
-                "An audio session is already running. Stop it before starting Zoom.".into(),
+                "An audio session is already running. Stop it before starting meeting audio.".into(),
             );
         }
         let incoming = if incoming {
@@ -116,21 +116,19 @@ impl Health {
             None
         };
         Ok(Baseline {
-            outgoing: self.outgoing_error_count,
+            outgoing: outgoing.then_some(self.outgoing_error_count),
             incoming,
         })
     }
 
-    pub fn routes_connected(&self, incoming: bool) -> bool {
-        self.outgoing_active.unwrap_or(true) && (!incoming || self.incoming_active == Some(true))
+    pub fn routes_connected(&self, outgoing: bool, incoming: bool) -> bool {
+        (!outgoing || self.outgoing_active.unwrap_or(true)) && (!incoming || self.incoming_active == Some(true))
     }
 
     pub fn new_failure(&self, baseline: Baseline) -> Option<String> {
-        changed(
-            self.outgoing_error_count,
-            baseline.outgoing,
-            self.outgoing_error.as_deref(),
-        )
+        baseline.outgoing.and_then(|count| {
+            changed(self.outgoing_error_count, count, self.outgoing_error.as_deref())
+        })
         .or_else(|| {
             changed(
                 self.incoming_error_count?,
@@ -158,7 +156,7 @@ fn changed(current: u64, baseline: u64, description: Option<&str>) -> Option<Str
 
 #[derive(Clone, Copy, Debug)]
 pub struct Baseline {
-    outgoing: u64,
+    outgoing: Option<u64>,
     incoming: Option<u64>,
 }
 
@@ -166,6 +164,8 @@ pub struct Monitor {
     // Dropping the session cancels its polling loop and discards any late response.
     _cancel: Sender<()>,
     errors: Receiver<String>,
+    endpoint: Endpoint,
+    baseline: Baseline,
 }
 
 impl Monitor {
@@ -173,7 +173,7 @@ impl Monitor {
         Self::watch(
             endpoint,
             Baseline {
-                outgoing: baseline,
+                outgoing: Some(baseline),
                 incoming: None,
             },
         )
@@ -200,10 +200,16 @@ impl Monitor {
         Self {
             _cancel: cancel,
             errors,
+            endpoint,
+            baseline,
         }
     }
     pub fn error(&self) -> Option<String> {
         self.errors.try_recv().ok()
+    }
+
+    pub fn failure_on_host_exit(&self) -> Option<String> {
+        self.endpoint.read().ok()?.new_failure(self.baseline)
     }
 }
 
@@ -212,30 +218,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn host_exit_can_read_a_new_provider_failure_before_the_poll() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = Endpoint {
+            port: listener.local_addr().unwrap().port(),
+            expected_pid: Some(17),
+        };
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = std::io::BufReader::new(&mut socket);
+            use std::io::BufRead;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(socket, "HTTP/1.0 200 OK\r\n\r\n{}", serde_json::json!({
+                "service": "soniox-bridge", "pid": 17, "key_configured": true,
+                "outgoing_error_count": 1, "outgoing_error": "Soniox certificate rejected",
+            })).unwrap();
+        });
+        let monitor = Monitor::start(endpoint, 0);
+        assert_eq!(
+            monitor.failure_on_host_exit().as_deref(),
+            Some("Soniox certificate rejected")
+        );
+        server.join().unwrap();
+    }
+    #[test]
     fn zoom_checks_only_requested_routes_and_supports_older_engines_for_outgoing() {
         let mut health: Health = serde_json::from_value(serde_json::json!({
             "service": "soniox-bridge", "key_configured": true, "outgoing_error_count": 0,
             "incoming_error": "a past failure"
         }))
         .unwrap();
-        assert!(health.zoom_baseline(false).is_ok());
-        assert!(health.routes_connected(false));
-        assert!(health.zoom_baseline(true).is_err());
+        assert!(health.zoom_baseline(true, false).is_ok());
+        assert!(health.routes_connected(true, false));
+        assert!(health.zoom_baseline(false, true).is_err());
 
         health.outgoing_active = Some(false);
         health.incoming_active = Some(true);
         health.incoming_error_count = Some(1);
-        assert!(health.zoom_baseline(false).is_ok());
+        assert!(health.zoom_baseline(true, false).is_ok());
         assert!(
             health
-                .zoom_baseline(true)
+                .zoom_baseline(true, true)
                 .unwrap_err()
                 .contains("already running")
         );
-        assert!(!health.routes_connected(true));
+        assert!(!health.routes_connected(true, true));
+        assert!(health.routes_connected(false, true));
         health.outgoing_active = Some(true);
-        assert!(health.routes_connected(true));
-        assert!(health.zoom_baseline(false).is_err());
+        assert!(health.routes_connected(true, true));
+        assert!(health.zoom_baseline(true, false).is_err());
+
+        health.incoming_active = Some(false);
+        let listen_only = health.zoom_baseline(false, true).unwrap();
+        assert!(!health.routes_connected(false, true));
+        health.incoming_active = Some(true);
+        health.outgoing_active = Some(false);
+        health.outgoing_error_count += 1;
+        assert!(health.routes_connected(false, true));
+        assert!(health.new_failure(listen_only).is_none());
+        health.incoming_error_count = Some(2);
+        assert_eq!(health.new_failure(listen_only).as_deref(), Some("Meeting audio. a past failure"));
     }
 
     #[test]
@@ -254,7 +304,7 @@ mod tests {
             default_incoming_language: None,
         };
         let preview = |outgoing| Baseline {
-            outgoing,
+            outgoing: Some(outgoing),
             incoming: None,
         };
         assert!(health.new_failure(preview(5)).is_none());
@@ -270,13 +320,13 @@ mod tests {
         );
         assert!(
             health
-                .new_failure(health.zoom_baseline(true).unwrap())
+                .new_failure(health.zoom_baseline(true, true).unwrap())
                 .is_none()
         );
         assert_eq!(
             health
                 .new_failure(Baseline {
-                    outgoing: 5,
+                    outgoing: Some(5),
                     incoming: Some(6)
                 })
                 .as_deref(),

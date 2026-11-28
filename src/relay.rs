@@ -104,7 +104,7 @@ fn local_session_closed(error: &axum::Error) -> bool {
 }
 
 struct Host<'a> {
-    socket: WebSocket,
+    socket: &'a mut WebSocket,
     preferences: Preferences<'a>,
     rate: u32,
     seq: u32,
@@ -210,7 +210,7 @@ fn packet(frame: Option<(u32, Vec<u8>)>, rate: u32) -> Result<Event> {
 }
 
 pub async fn run<F>(
-    mut socket: WebSocket,
+    socket: &mut WebSocket,
     preferences: Preferences<'_>,
     delivery: Delivery,
     translate: impl Fn(Translation, u32, Receiver<Vec<u8>>, Sender<Speech>) -> F,
@@ -218,7 +218,7 @@ pub async fn run<F>(
 where
     F: Future<Output = Result<()>>,
 {
-    let Some((rate, pcm)) = timeout(Duration::from_secs(10), microphone(&mut socket))
+    let Some((rate, pcm)) = timeout(Duration::from_secs(10), microphone(socket))
         .await
         .context("No microphone audio received within 10 seconds")??
     else {
@@ -269,7 +269,7 @@ async fn route(
         let event = match first.take() {
             Some(pcm) => Event::Microphone(pcm),
             None => tokio::select! {
-                pcm = microphone(&mut host.socket) => packet(pcm?, host.rate)?,
+                pcm = microphone(host.socket) => packet(pcm?, host.rate)?,
                 Some(pcm) = speech.recv(), if translating => Event::Playback(pcm),
                 result = &mut process, if translating => Event::ProviderFinished(result),
                 _ = control.tick() => Event::CheckMode,
@@ -383,7 +383,7 @@ mod tests {
             let handler = {
                 let (ready, finish) = (ready.clone(), finish.clone());
                 move |headers: axum::http::HeaderMap, upgrade: WebSocketUpgrade| async move {
-                    upgrade.on_upgrade(move |socket| async move {
+                    upgrade.on_upgrade(move |mut socket| async move {
                         let file = std::env::temp_dir()
                             .join(format!("bridge-stream-test-{}.json", std::process::id()));
                         let preferences = Preferences {
@@ -392,7 +392,7 @@ mod tests {
                             fallback: "en",
                         };
                         run(
-                            socket,
+                            &mut socket,
                             preferences,
                             Delivery::from_headers(&headers),
                             |_, _, mut input, output| {
@@ -487,7 +487,7 @@ mod tests {
             );
             move |axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
                   upgrade: WebSocketUpgrade| async move {
-                upgrade.on_upgrade(move |socket| async move {
+                upgrade.on_upgrade(move |mut socket| async move {
                     let outgoing = uri.path() == "/ws/audio";
                     let preferences = Preferences {
                         path: &path,
@@ -495,7 +495,7 @@ mod tests {
                         fallback: if outgoing { "ja" } else { "nl" },
                     };
                     run(
-                        socket,
+                        &mut socket,
                         preferences,
                         Delivery::Whole(Vec::new()),
                         |languages, _, mut mic, output| {

@@ -104,6 +104,84 @@
       "theme": "default",
       "bundled_sha256": "5d989476ea7b4be6e244afff42ac3b405113a52e617a0efdd4f19ca3f78bd2c2",
       "color": "#ffffff"
+    },
+    {
+      "file": "lucide-headphones.svg",
+      "label": "headphones",
+      "category": "",
+      "aliases": [],
+      "status": "pinned",
+      "source": "https://raw.githubusercontent.com/lucide-icons/lucide/1ef60af944de207e0d5176905a0759ba12e6ee8d/icons/headphones.svg",
+      "archive_member": "icons/headphones.svg",
+      "archive_sha256": null,
+      "sha256": "120d9a79448bfe306a28228d0c6f7dc1798f22aeb5771d20c4ece2bbf8b551e4",
+      "preparation": {
+        "profile": "standard",
+        "removed": [],
+        "metadata_removed": 0,
+        "rights_notices": [],
+        "styles_inlined": 0,
+        "viewbox_from_dimensions": false,
+        "contrast": "review-on-both",
+        "source_sha256": "7719585dafa921805aefc21fc3262bbcc621507610a653b84e1632236650b35a"
+      },
+      "library": "lucide",
+      "name": "headphones",
+      "theme": "default",
+      "color": "#ffffff",
+      "bundled_sha256": "120d9a79448bfe306a28228d0c6f7dc1798f22aeb5771d20c4ece2bbf8b551e4"
+    },
+    {
+      "file": "lucide-video.svg",
+      "label": "video",
+      "category": "",
+      "aliases": [],
+      "status": "pinned",
+      "source": "https://raw.githubusercontent.com/lucide-icons/lucide/1ef60af944de207e0d5176905a0759ba12e6ee8d/icons/video.svg",
+      "archive_member": "icons/video.svg",
+      "archive_sha256": null,
+      "sha256": "d0c30230783e6fc81c86dcf1f457eb23ad5b190c6fe1b84aedf319cf1964cc8c",
+      "preparation": {
+        "profile": "standard",
+        "removed": [],
+        "metadata_removed": 0,
+        "rights_notices": [],
+        "styles_inlined": 0,
+        "viewbox_from_dimensions": false,
+        "contrast": "review-on-both",
+        "source_sha256": "d4fb6587f282c1152b953fe9494cd8ccafdf1e9f44957fbb7fe8dc7af0457597"
+      },
+      "library": "lucide",
+      "name": "video",
+      "theme": "default",
+      "color": "#ffffff",
+      "bundled_sha256": "d0c30230783e6fc81c86dcf1f457eb23ad5b190c6fe1b84aedf319cf1964cc8c"
+    },
+    {
+      "file": "lucide-settings.svg",
+      "label": "settings",
+      "category": "",
+      "aliases": [],
+      "status": "pinned",
+      "source": "https://raw.githubusercontent.com/lucide-icons/lucide/1ef60af944de207e0d5176905a0759ba12e6ee8d/icons/settings.svg",
+      "archive_member": "icons/settings.svg",
+      "archive_sha256": null,
+      "sha256": "b578848cac03479fd412cc7fc4832048972ab426d4f6f7b5fc78b551f2068b64",
+      "preparation": {
+        "profile": "standard",
+        "removed": [],
+        "metadata_removed": 0,
+        "rights_notices": [],
+        "styles_inlined": 0,
+        "viewbox_from_dimensions": false,
+        "contrast": "review-on-both",
+        "source_sha256": "0ae27fd0f81999229e3127ac96c5b32edfea448e291d509e76212b917551d66b"
+      },
+      "library": "lucide",
+      "name": "settings",
+      "theme": "default",
+      "color": "#ffffff",
+      "bundled_sha256": "b578848cac03479fd412cc7fc4832048972ab426d4f6f7b5fc78b551f2068b64"
     }
   ]
 }

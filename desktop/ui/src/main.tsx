@@ -1,9 +1,27 @@
 import { createRoot } from "react-dom/client";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { App, tabFromHash } from "./App";
 import { frontend } from "./runtime";
+import { DesktopZoomControls } from "./ZoomControls";
 import "./style.css";
 
 const root = createRoot(document.getElementById("root")!);
-frontend(window.location)
-  .then((options) => root.render(<App {...options} startTab={tabFromHash(location.hash)} />))
-  .catch((error: Error) => root.render(<main className="primary-pane"><p role="alert">{error.message}</p></main>));
+const nativeWindow = isTauri() ? getCurrentWebviewWindow() : undefined;
+if (nativeWindow?.label === "zoom-controls") {
+  root.render(<DesktopZoomControls />);
+} else {
+  frontend(window.location)
+    .then((options) => root.render(<App {...options} startTab={tabFromHash(location.hash)} windowControls={nativeWindow}
+      nativeSettings={nativeWindow?.label === "settings" ? {
+        kind: "popup",
+        update: setup => invoke("settings_window", { request: { action: "update", setup } }),
+        close: () => nativeWindow.close(),
+      } : nativeWindow ? {
+        kind: "owner",
+        open: setup => invoke("settings_window", { request: { action: "open", setup } }),
+        onClose: callback => listen("settings-window-closed", callback),
+      } : undefined} />))
+    .catch((error: Error) => root.render(<main className="primary-pane"><p role="alert">{error.message}</p></main>));
+}

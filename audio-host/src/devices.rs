@@ -66,7 +66,7 @@ where
             }
         },
         move |e| {
-            let _ = errors.try_send(e.to_string());
+            let _ = errors.try_send(format!("Input device stopped: {e}"));
         },
         None,
     )?)
@@ -91,7 +91,7 @@ fn output_stream<T: SizedSample + FromSample<i16>>(
             }
         },
         move |e| {
-            let _ = errors.try_send(e.to_string());
+            let _ = errors.try_send(format!("Playback device stopped: {e}"));
         },
         None,
     )?)

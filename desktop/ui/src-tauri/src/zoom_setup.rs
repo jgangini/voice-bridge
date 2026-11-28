@@ -31,6 +31,18 @@ impl Setup {
         serde_json::from_reader(std::fs::File::open(path).ok()?).ok()
     }
 
+    pub(super) fn update_physical_devices(&mut self, selection: &Selection) -> bool {
+        if Cable::of(&selection.input).is_some()
+            || Cable::of(&selection.output).is_some()
+            || (self.microphone == selection.input && self.headphones == selection.output)
+        {
+            return false;
+        }
+        self.microphone.clone_from(&selection.input);
+        self.headphones.clone_from(&selection.output);
+        true
+    }
+
     pub(super) fn choose_incoming(&mut self, devices: &Devices) -> bool {
         let Some(outgoing) = Cable::of(&self.outgoing) else {
             return false;
@@ -56,27 +68,33 @@ impl Setup {
                 file.persist(&path)?;
                 Ok(())
             })
-            .map_err(|_: std::io::Error| "Could not save the Zoom audio setup.".into())
+            .map_err(|_: std::io::Error| "Could not save the meeting audio setup.".into())
     }
 
-    pub(super) fn routes(&self, devices: &Devices) -> Option<(Selection, Option<Selection>)> {
-        let microphone = devices.inputs.iter().find(|d| d.name == self.microphone)?;
+    pub(super) fn routes(&self, devices: &Devices) -> Option<(Option<Selection>, Option<Selection>)> {
         let headphones = devices.outputs.iter().find(|d| d.name == self.headphones)?;
-        if Cable::of(&microphone.name).is_some() || Cable::of(&headphones.name).is_some() {
+        if Cable::of(&headphones.name).is_some() {
             return None;
         }
-        let outgoing = devices.outputs.iter().find(|d| d.name == self.outgoing)?;
-        let outgoing_cable = Cable::of(&outgoing.name)?;
-        recording_end(devices, &outgoing.name)?;
-        let outgoing = Selection {
-            input: self.microphone.clone(),
-            output: self.outgoing.clone(),
+        let outgoing = if self.outgoing == "direct" {
+            None
+        } else {
+            let microphone = devices.inputs.iter().find(|d| d.name == self.microphone)?;
+            if Cable::of(&microphone.name).is_some() {
+                return None;
+            }
+            let cable = devices.outputs.iter().find(|d| d.name == self.outgoing)?;
+            recording_end(devices, &cable.name)?;
+            Some(Selection {
+                input: self.microphone.clone(),
+                output: self.outgoing.clone(),
+            })
         };
         let incoming = if self.incoming.is_empty() {
             None
         } else {
             let cable = devices.outputs.iter().find(|d| d.name == self.incoming)?;
-            if Cable::of(&cable.name)? == outgoing_cable {
+            if Some(Cable::of(&cable.name)?) == Cable::of(&self.outgoing) {
                 return None;
             }
             let recording = recording_end(devices, &cable.name)?;
@@ -85,7 +103,7 @@ impl Setup {
                 output: self.headphones.clone(),
             })
         };
-        Some((outgoing, incoming))
+        (outgoing.is_some() || incoming.is_some()).then_some((outgoing, incoming))
     }
 }
 
@@ -134,7 +152,7 @@ mod tests {
             sample_rate: Some(48_000),
             is_default: false,
         };
-        let devices = Devices {
+        let mut devices = Devices {
             inputs: ["Razer microphone", "CABLE Output", "CABLE-A Output"]
                 .map(device)
                 .into(),
@@ -154,6 +172,7 @@ mod tests {
             incoming: "CABLE-A Input".into(),
         };
         let (out, incoming) = setup.routes(&devices).unwrap();
+        let out = out.unwrap();
         assert_eq!(out.input, "Razer microphone");
         assert_eq!(out.output, "CABLE Input");
         let incoming = incoming.unwrap();
@@ -170,5 +189,16 @@ mod tests {
         assert!(setup.routes(&devices).unwrap().1.is_none());
         assert!(setup.choose_incoming(&devices));
         assert_eq!(setup.incoming, "CABLE-A Input");
+
+        setup.outgoing = "direct".into();
+        setup.incoming = "CABLE Input".into();
+        setup.microphone.clear(); // The meeting app opens the physical microphone in this mode.
+        devices.outputs.retain(|device| device.name != "CABLE-A Input");
+        devices.inputs.retain(|device| device.name != "CABLE-A Output");
+        let (outgoing, incoming) = setup.routes(&devices).unwrap();
+        assert!(outgoing.is_none());
+        assert_eq!(incoming.unwrap().input, "CABLE Output");
+        setup.incoming.clear();
+        assert!(setup.routes(&devices).is_none());
     }
 }
