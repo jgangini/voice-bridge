@@ -14,6 +14,9 @@ mod languages;
 mod model;
 mod recording;
 mod session;
+#[path = "../../../../src/transcript_format.rs"]
+mod transcript_format;
+mod transcripts;
 #[path = "../../../../src/voice_id.rs"]
 mod voice_id;
 mod voices;
@@ -44,6 +47,7 @@ fn main() {
             bridge::voice_bridge,
             bridge::preview_voice_sample,
             bridge::settings_window,
+            bridge::open_history_window,
             bridge::zoom_control
         ])
         .on_window_event(|window, event| {

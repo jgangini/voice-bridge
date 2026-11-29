@@ -182,6 +182,32 @@
       "theme": "default",
       "color": "#ffffff",
       "bundled_sha256": "b578848cac03479fd412cc7fc4832048972ab426d4f6f7b5fc78b551f2068b64"
+    },
+    {
+      "file": "lucide-file-text.svg",
+      "label": "file-text",
+      "category": "",
+      "aliases": [],
+      "status": "pinned",
+      "source": "https://raw.githubusercontent.com/lucide-icons/lucide/1ef60af944de207e0d5176905a0759ba12e6ee8d/icons/file-text.svg",
+      "archive_member": "icons/file-text.svg",
+      "archive_sha256": null,
+      "sha256": "52441ba4a1183c52de1b557da4a4e5f8e1018ada1cce187cbcdd36c4f14dbc76",
+      "preparation": {
+        "profile": "standard",
+        "removed": [],
+        "metadata_removed": 0,
+        "rights_notices": [],
+        "styles_inlined": 0,
+        "viewbox_from_dimensions": false,
+        "contrast": "review-on-both",
+        "source_sha256": "52ca55846c202335fb870c8aa23e9345630ec10489303756d62e750f7109605c"
+      },
+      "library": "lucide",
+      "name": "file-text",
+      "theme": "default",
+      "color": "#ffffff",
+      "bundled_sha256": "e11e69066d6d75c2327fdb3d3ae98836bcd393a618d41e80e3fa6ca8d4c6924a"
     }
   ]
 }

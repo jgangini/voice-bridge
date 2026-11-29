@@ -1,9 +1,11 @@
 mod clock;
 mod original;
 
+use crate::transcripts::{Original, Track};
 use original::OriginalAudio;
 pub(crate) use original::Resampler;
 
+use std::collections::{HashMap, hash_map::Entry};
 use std::mem;
 use std::path::Path;
 use std::sync::Arc;
@@ -31,6 +33,10 @@ const MAX_TEXT: usize = 32 * 1024;
 // The Windows client has 45 seconds of playback capacity.
 const MAX_AUDIO: usize = 40 * 48_000 * 2;
 const STREAM_ID: &str = "speech";
+const MEETING_VOICES: [&str; 15] = [
+    "Rafael", "Lucia", "Mateo", "Sofia", "Adrian", "Mina", "Daniel", "Nina", "Noah", "Emma",
+    "Jack", "Claire", "Owen", "Grace", "Kenji",
+];
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,6 +44,12 @@ pub struct Translation {
     pub source: Option<String>,
     pub target: String,
     pub original_when_same: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SessionOptions<'a> {
+    pub ca_path: Option<&'a Path>,
+    pub track: Option<Track<'a>>,
 }
 
 fn tls_connector(certificate: std::io::Result<Vec<u8>>) -> Result<Option<Connector>> {
@@ -161,43 +173,90 @@ fn event(frame: Option<Result<Message, Error>>) -> Result<Option<Value>> {
 }
 
 #[derive(Default)]
-struct PendingTranslation {
+struct PendingTranslation<'a> {
     text: String,
+    speaker: Option<String>,
+    emitted_translation: bool,
     contains_other_source: bool,
+    transcript: Option<Original<'a>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Turn {
-    Text(String),
+    Text(String, Option<String>, Option<u64>),
     Original(Vec<u8>),
 }
 
-impl PendingTranslation {
-    fn finish(
+impl PendingTranslation<'_> {
+    fn append(
         &mut self,
-        original: Option<&mut OriginalAudio<'_>>,
+        token: &Value,
+        text: &str,
+        identify_speakers: bool,
         prefer_spanish_times: bool,
-    ) -> Option<Turn> {
-        let Self {
-            text,
-            contains_other_source,
-        } = mem::take(self);
-        let no_translation = text.trim().is_empty();
-        let audio = original.and_then(|audio| audio.finish(no_translation));
-        if no_translation {
-            return audio.map(Turn::Original);
+        ready: &mut Vec<Turn>,
+    ) -> Result<()> {
+        let speaker = token["speaker"]
+            .as_str()
+            .filter(|id| identify_speakers && !id.is_empty());
+        if let (Some(current), Some(next)) = (self.speaker.as_deref(), speaker)
+            && current != next
+        {
+            ready.extend(self.take_text(prefer_spanish_times));
         }
+        if self.speaker.is_none() {
+            self.speaker = speaker.map(str::to_owned);
+        }
+        ensure!(
+            self.text.len() + text.len() <= MAX_TEXT,
+            "translated utterance too long"
+        );
+        self.text.push_str(text);
+        self.contains_other_source |= prefer_spanish_times && token["source_language"] != "es";
+        Ok(())
+    }
+
+    fn take_text(&mut self, prefer_spanish_times: bool) -> Option<Turn> {
+        let text = mem::take(&mut self.text);
+        let speaker = self.speaker.take();
+        let contains_other_source = mem::take(&mut self.contains_other_source);
+        if text.trim().is_empty() {
+            return None;
+        }
+        self.emitted_translation = true;
         let spoken = if prefer_spanish_times && !contains_other_source {
             clock::spanish_answer_for_synthesis(&text)
         } else {
             None
         };
-        Some(Turn::Text(spoken.unwrap_or(text)))
+        let segment = self.transcript.as_ref().map(Original::segment);
+        Some(Turn::Text(spoken.unwrap_or(text), speaker, segment))
+    }
+
+    fn finish(
+        &mut self,
+        original: Option<&mut OriginalAudio<'_>>,
+        prefer_spanish_times: bool,
+    ) -> Option<Turn> {
+        let had_split = self.emitted_translation;
+        let translated = self.take_text(prefer_spanish_times);
+        if let Some(transcript) = &mut self.transcript {
+            let shared = match &translated {
+                Some(Turn::Text(_, speaker, Some(segment))) if !had_split => {
+                    Some((*segment, speaker.as_deref()))
+                }
+                _ => None,
+            };
+            transcript.boundary(shared);
+        }
+        let no_translation = !mem::take(&mut self.emitted_translation);
+        let audio = original.and_then(|audio| audio.finish(no_translation));
+        translated.or_else(|| audio.map(Turn::Original))
     }
 }
 
 fn utterances(
-    pending: &mut PendingTranslation,
+    pending: &mut PendingTranslation<'_>,
     response: &Value,
     prefer_spanish_times: bool,
     mut original: Option<&mut OriginalAudio<'_>>,
@@ -211,15 +270,20 @@ fn utterances(
             if matches!(text, "<end>" | "<fin>") {
                 ready.extend(pending.finish(original.as_deref_mut(), prefer_spanish_times));
             } else if token["translation_status"] == "translation" {
-                ensure!(
-                    pending.text.len() + text.len() <= MAX_TEXT,
-                    "translated utterance too long"
-                );
-                pending.text.push_str(text);
-                pending.contains_other_source |=
-                    prefer_spanish_times && token["source_language"] != "es";
-            } else if let Some(audio) = original.as_deref_mut() {
-                audio.observe(token);
+                pending.append(
+                    token,
+                    text,
+                    original.is_some(),
+                    prefer_spanish_times,
+                    &mut ready,
+                )?;
+            } else {
+                if let Some(transcript) = &mut pending.transcript {
+                    transcript.append(token, text);
+                }
+                if let Some(audio) = original.as_deref_mut() {
+                    audio.observe(token);
+                }
             }
         }
     }
@@ -236,12 +300,15 @@ async fn transcribe(
     sample_rate: u32,
     mut input: Receiver<Vec<u8>>,
     turns: Sender<Turn>,
-    ca_path: Option<&Path>,
+    options: SessionOptions<'_>,
 ) -> Result<()> {
-    let mut socket = connect(url, key, ca_path).await?;
+    let mut socket = connect(url, key, options.ca_path).await?;
     let mut config = json!({
         "model": "stt-rt-v6", "audio_format": "pcm_s16le", "sample_rate": sample_rate,
-        "num_channels": 1, "enable_endpoint_detection": true, "max_endpoint_delay_ms": 1000,
+        "num_channels": 1, "enable_endpoint_detection": true,
+        "max_endpoint_delay_ms": if languages.original_when_same { 500 } else { 1000 },
+        "enable_language_identification": languages.original_when_same,
+        "enable_speaker_diarization": languages.original_when_same,
         "translation": { "type": "one_way", "target_language": languages.target }
     });
     if let Some(source) = &languages.source {
@@ -249,7 +316,12 @@ async fn transcribe(
     }
     send(&mut socket, payload(config)).await?;
 
-    let mut pending = PendingTranslation::default();
+    let mut pending = PendingTranslation {
+        transcript: options
+            .track
+            .map(|track| Original::new(track, languages.source.as_deref())),
+        ..Default::default()
+    };
     let mut original = languages
         .original_when_same
         .then(|| OriginalAudio::new(&languages.target, sample_rate));
@@ -363,7 +435,7 @@ async fn speak(
     socket: &mut Socket,
     target: &str,
     voice: &str,
-    text: &str,
+    mut text: &str,
     output: &Sender<Speech>,
 ) -> Result<()> {
     send(
@@ -374,8 +446,6 @@ async fn speak(
         })),
     )
     .await?;
-    let spoken = clock::for_synthesis(text, target);
-    let mut text = spoken.as_ref();
     while !text.is_empty() {
         // Soniox limits each text message to 5000 characters. Preserve UTF-8 boundaries.
         let (chunk, rest) = text.split_at(text.floor_char_boundary(5000));
@@ -408,9 +478,10 @@ async fn synthesize(
     voice: &str,
     mut turns: Receiver<Turn>,
     output: &Sender<Speech>,
-    ca_path: Option<&Path>,
+    options: SessionOptions<'_>,
 ) -> Result<()> {
     let mut socket = None;
+    let mut voices = HashMap::new();
     loop {
         let turn = if let Some(socket) = &mut socket {
             match timeout(Duration::from_secs(20), turns.recv()).await {
@@ -424,18 +495,48 @@ async fn synthesize(
             turns.recv().await
         };
         match turn {
-            Some(Turn::Text(text)) => {
+            Some(Turn::Text(text, speaker, segment)) => {
+                let next = MEETING_VOICES.get(voices.len()).copied();
+                let voice = speaker
+                    .as_ref()
+                    .and_then(|id| match voices.entry(id.clone()) {
+                        Entry::Occupied(entry) => Some(*entry.get()),
+                        Entry::Vacant(entry) => next.map(|voice| *entry.insert(voice)),
+                    })
+                    .unwrap_or(voice);
+                let spoken = clock::for_synthesis(&text, target);
+                let speaker = speaker.as_deref();
+                if let (Some(track), Some(segment)) = (options.track, segment) {
+                    track.record(
+                        segment,
+                        "translation",
+                        Some(&spoken),
+                        speaker,
+                        Some(target),
+                        Some(voice),
+                    );
+                }
                 if socket.is_none() {
-                    socket = Some(connect(url, key, ca_path).await?);
+                    socket = Some(connect(url, key, options.ca_path).await?);
                 }
                 speak(
                     socket.as_mut().expect("synthesis socket connected"),
                     target,
                     voice,
-                    &text,
+                    &spoken,
                     output,
                 )
                 .await?;
+                if let (Some(track), Some(segment)) = (options.track, segment) {
+                    track.record(
+                        segment,
+                        "synthesis_complete",
+                        None,
+                        speaker,
+                        Some(target),
+                        Some(voice),
+                    );
+                }
             }
             Some(Turn::Original(pcm)) => {
                 output.send(Speech::Start).await?;
@@ -456,10 +557,10 @@ pub async fn translate(
     sample_rate: u32,
     input: Receiver<Vec<u8>>,
     output: Sender<Speech>,
-    ca_path: &Path,
+    options: SessionOptions<'_>,
 ) -> Result<()> {
     translate_via(
-        (STT_URL, TTS_URL, Some(ca_path)),
+        (STT_URL, TTS_URL, options),
         key,
         languages,
         voice,
@@ -471,7 +572,7 @@ pub async fn translate(
 }
 
 async fn translate_via(
-    urls: (&str, &str, Option<&Path>),
+    urls: (&str, &str, SessionOptions<'_>),
     key: &str,
     languages: &Translation,
     voice: &str,
@@ -480,8 +581,8 @@ async fn translate_via(
     output: Sender<Speech>,
 ) -> Result<()> {
     let (texts, utterances) = mpsc::channel(4);
-    let (stt_url, tts_url, ca_path) = urls;
-    let stt = transcribe(stt_url, key, languages, sample_rate, input, texts, ca_path);
+    let (stt_url, tts_url, options) = urls;
+    let stt = transcribe(stt_url, key, languages, sample_rate, input, texts, options);
     let tts = synthesize(
         tts_url,
         key,
@@ -489,7 +590,7 @@ async fn translate_via(
         voice,
         utterances,
         &output,
-        ca_path,
+        options,
     );
     tokio::pin!(stt, tts);
     let pipeline = async {
@@ -559,7 +660,7 @@ mod tests {
         ], "finished": true});
         assert_eq!(
             utterances(&mut pending, &end, false, None).unwrap(),
-            ["Hello.", " Bye."].map(|text| Turn::Text(text.into()))
+            ["Hello.", " Bye."].map(|text| Turn::Text(text.into(), None, None))
         );
         assert!(
             utterances(&mut pending, &json!({"finished": true}), false, None)
@@ -599,7 +700,7 @@ mod tests {
                     "The numbers are 9 and 15.",
                     if prefer { "nine oh five." } else { "9 and 5." }
                 ]
-                .map(|text| Turn::Text(text.into()))
+                .map(|text| Turn::Text(text.into(), None, None))
             );
         }
     }
@@ -622,7 +723,7 @@ mod tests {
         input.send(pcm.clone()).await.unwrap();
         drop(input);
         let bridge = translate_via(
-            (&url, "ws://127.0.0.1:0", None),
+            (&url, "ws://127.0.0.1:0", SessionOptions::default()),
             "test",
             &languages,
             "Maya",
@@ -665,6 +766,152 @@ mod tests {
         result.unwrap();
     }
 
+    #[tokio::test]
+    async fn incoming_translates_different_languages_with_stable_speaker_voices() {
+        use crate::transcripts::tests::{fixture, read_and_remove};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let languages = Translation {
+            source: None,
+            target: "es".into(),
+            original_when_same: true,
+        };
+        let (input, mic) = mpsc::channel(1);
+        let (audio, mut playback) = mpsc::channel(1);
+        input.send(vec![42, 0]).await.unwrap();
+        drop(input);
+        let (profile, path, log) = fixture().await;
+        let options = SessionOptions {
+            track: Some(log.track(false)),
+            ..SessionOptions::default()
+        };
+        let bridge = translate_via(
+            (&url, &url, options),
+            "test",
+            &languages,
+            "Maya",
+            48_000,
+            mic,
+            audio,
+        );
+        let provider = async {
+            let mut stt = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let config = event(stt.next().await).unwrap().unwrap();
+            assert_eq!(config["enable_language_identification"], true);
+            assert_eq!(config["enable_speaker_diarization"], true);
+            assert_eq!(config["max_endpoint_delay_ms"], 500);
+            assert_eq!(
+                config["translation"],
+                json!({"type":"one_way","target_language":"es"})
+            );
+            assert!(config.get("language_hints").is_none());
+            assert_eq!(
+                stt.next().await.unwrap().unwrap(),
+                Message::binary(vec![42, 0])
+            );
+            assert_eq!(stt.next().await.unwrap().unwrap(), Message::text(""));
+
+            let translated = |text, speaker, source| {
+                json!({"text":text,"speaker":speaker,"source_language":source,
+                    "language":"es","is_final":true,"translation_status":"translation"})
+            };
+            let end = json!({"text":"<end>","is_final":true});
+            stt.send(payload(json!({"tokens":[
+                {"text":"Bom dia.","speaker":"7","language":"pt","is_final":true,"translation_status":"original"},
+                translated("Buenos", Some("7"), "pt"),
+                translated(" días.", None, "pt"),
+                {"text":"ignore","speaker":"4","is_final":false,
+                    "translation_status":"translation"}
+            ]})))
+            .await
+            .unwrap();
+            stt.send(payload(json!({"tokens":[
+                {"text":"Hello everyone.","speaker":"2","language":"en","is_final":true,"translation_status":"original"},
+                translated("Hola a todos.", Some("2"), "en"),
+                end.clone(),
+                {"text":"Até logo.","speaker":"7","language":"pt","is_final":true,"translation_status":"original"},
+                translated("Hasta luego.", Some("7"), "pt"),
+                end.clone(),
+                translated("Hasta mañana.", Some("4"), "en"),
+                end.clone(),
+                translated("Adiós.", None, "en"),
+                end
+            ], "finished":true})))
+                .await
+                .unwrap();
+
+            let mut tts = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            for (voice, expected) in [
+                ("Rafael", "Buenos días."),
+                ("Lucia", "Hola a todos."),
+                ("Rafael", "Hasta luego."),
+                ("Mateo", "Hasta mañana."),
+                ("Maya", "Adiós."),
+            ] {
+                let config = event(tts.next().await).unwrap().unwrap();
+                assert_eq!(config["voice"], voice);
+                assert_eq!(config["language"], "es");
+                let text = event(tts.next().await).unwrap().unwrap();
+                assert_eq!(text["text"], expected);
+                assert_eq!(text["text_end"], true);
+                tts.send(payload(json!({
+                    "stream_id":STREAM_ID, "audio":"AQI=", "audio_end":true, "terminated":true
+                })))
+                .await
+                .unwrap();
+                assert_eq!(playback.recv().await, Some(Speech::Start));
+                assert_eq!(playback.recv().await, Some(Speech::Pcm(vec![1, 2])));
+                assert_eq!(playback.recv().await, Some(Speech::End));
+            }
+            assert!(playback.recv().await.is_none());
+        };
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(bridge, provider)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        let records = read_and_remove(profile, path, log).await;
+        assert_eq!(records.len(), 13);
+        let original: Vec<_> = records
+            .iter()
+            .filter(|log| log["kind"] == "original")
+            .collect();
+        assert_eq!(
+            original
+                .iter()
+                .map(|log| log["text"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["Bom dia.", "Hello everyone.", "Até logo."]
+        );
+        let synthesized: Vec<_> = records
+            .iter()
+            .filter(|log| log["kind"] != "original")
+            .collect();
+        assert_ne!(original[0]["segment_id"], synthesized[0]["segment_id"]);
+        assert_ne!(original[1]["segment_id"], synthesized[2]["segment_id"]);
+        assert_eq!(original[2]["segment_id"], synthesized[4]["segment_id"]);
+        for (logs, voice) in synthesized
+            .chunks_exact(2)
+            .zip(["Rafael", "Lucia", "Rafael", "Mateo", "Maya"])
+        {
+            assert_eq!(logs[0]["kind"], "translation");
+            assert_eq!(logs[1]["kind"], "synthesis_complete");
+            assert_eq!(logs[0]["segment_id"], logs[1]["segment_id"]);
+            assert_eq!(logs[0]["voice"], voice);
+            assert_eq!(logs[1]["voice"], voice);
+            assert_eq!(logs[0]["language"], "es");
+            assert_eq!(logs[1]["language"], "es");
+        }
+    }
+
     #[test]
     fn same_language_replay_never_duplicates_a_translated_or_mixed_turn() {
         let mut audio = OriginalAudio::new("es", 48_000);
@@ -680,7 +927,7 @@ mod tests {
             Some(&mut audio),
         )
         .unwrap();
-        assert_eq!(turns, [Turn::Text("Hola.".into())]);
+        assert_eq!(turns, [Turn::Text("Hola.".into(), None, None)]);
     }
 
     #[tokio::test]
@@ -771,7 +1018,7 @@ mod tests {
                 original_when_same: false,
             };
             let bridge = translate_via(
-                (&url, &url, None),
+                (&url, &url, SessionOptions::default()),
                 "test",
                 &languages,
                 "Maya",
@@ -797,6 +1044,7 @@ mod tests {
                 );
                 assert_eq!(config["enable_endpoint_detection"], true);
                 assert_eq!(config["max_endpoint_delay_ms"], 1000);
+                assert_eq!(config["enable_speaker_diarization"], false);
                 assert!(config.get("api_key").is_none());
                 assert_eq!(
                     stt.next().await.unwrap().unwrap(),

@@ -33,5 +33,10 @@ Section "Install"
     DetailPrint "Voice Bridge Setup failed. Extract the setup ZIP and run setup.cmd for detailed diagnostics."
     Abort
   done:
+    StrCmp $2 "-CheckOnly" finish
+    IfSilent finish
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Voice Bridge is installed. Meeting audio requires a separate setup for any missing VB-CABLE and Hi-Fi Cable drivers.$\r$\n$\r$\nOpen the official VB-Audio download page? Both drivers are donationware. Run their installers separately and restart Windows if prompted." IDNO finish
+    ExecShell "open" "https://vb-audio.com/Cable/"
+  finish:
     SetErrorLevel 0
 SectionEnd

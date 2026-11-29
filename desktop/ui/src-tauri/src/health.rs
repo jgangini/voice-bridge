@@ -2,6 +2,7 @@ use serde::Deserialize;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const OFFLINE: &str = "The local engine is offline. Open Docker Desktop and try again.";
@@ -48,6 +49,7 @@ pub struct Health {
     incoming_active: Option<bool>,
     default_outgoing_language: Option<String>,
     default_incoming_language: Option<String>,
+    transcript_error: Option<String>,
 }
 
 fn read(endpoint: Endpoint) -> Result<Health, String> {
@@ -164,6 +166,7 @@ pub struct Monitor {
     // Dropping the session cancels its polling loop and discards any late response.
     _cancel: Sender<()>,
     errors: Receiver<String>,
+    transcript_error: Arc<Mutex<Option<String>>>,
     endpoint: Endpoint,
     baseline: Baseline,
 }
@@ -182,13 +185,22 @@ impl Monitor {
     pub fn watch(endpoint: Endpoint, baseline: Baseline) -> Self {
         let (cancel, stop) = mpsc::channel();
         let (report, errors) = mpsc::channel();
+        let transcript_error = Arc::new(Mutex::new(None));
+        let transcript_notice = Arc::clone(&transcript_error);
         std::thread::spawn(move || {
             while matches!(
                 stop.recv_timeout(Duration::from_secs(2)),
                 Err(RecvTimeoutError::Timeout)
             ) {
                 let error = match endpoint.read() {
-                    Ok(h) => h.new_failure(baseline),
+                    Ok(h) => {
+                        if let Some(message) = &h.transcript_error
+                            && let Ok(mut notice) = transcript_notice.lock()
+                        {
+                            *notice = Some(message.clone());
+                        }
+                        h.new_failure(baseline)
+                    }
                     Err(e) => Some(e),
                 };
                 if let Some(e) = error {
@@ -200,12 +212,17 @@ impl Monitor {
         Self {
             _cancel: cancel,
             errors,
+            transcript_error,
             endpoint,
             baseline,
         }
     }
     pub fn error(&self) -> Option<String> {
         self.errors.try_recv().ok()
+    }
+
+    pub fn transcript_error(&self) -> Option<String> {
+        self.transcript_error.lock().ok()?.clone()
     }
 
     pub fn failure_on_host_exit(&self) -> Option<String> {
@@ -302,6 +319,7 @@ mod tests {
             outgoing_active: Some(false),
             default_outgoing_language: None,
             default_incoming_language: None,
+            transcript_error: None,
         };
         let preview = |outgoing| Baseline {
             outgoing: Some(outgoing),

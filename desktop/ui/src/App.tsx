@@ -2,34 +2,39 @@ import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type
 import { Audio, isCable, type AudioTab } from "./Audio";
 import { defaults, type AudioStatus, type Device, type Devices, type Languages, type Send, type Settings as SavedSettings } from "./bridge";
 import { Settings } from "./Settings";
+import { DocumentsMenu, TranscriptHistory } from "./Transcripts";
 import { useDemoZoomShortcut, ZoomControls } from "./ZoomControls";
-import { zoomRoutesReady } from "./ZoomAudioSettings";
+import { defaultOutgoingCable, zoomRoutesReady } from "./ZoomAudioSettings";
 import previewIcon from "../../assets/lucide-headphones.svg?no-inline";
 import meetingsIcon from "../../assets/lucide-video.svg?no-inline";
 import settingsIcon from "../../assets/lucide-settings.svg?no-inline";
 
-export type Tab = AudioTab | "settings";
+export type Tab = AudioTab | "transcripts" | "settings";
+const defaultTab: AudioTab = "zoom";
 const navigation = {
-  preview: { label: "Preview", icon: previewIcon },
   zoom: { label: "Meetings", icon: meetingsIcon },
+  preview: { label: "Preview", icon: previewIcon },
   settings: { label: "Settings", icon: settingsIcon },
 };
-const tabs = Object.keys(navigation) as Tab[];
+const tabs = Object.keys(navigation) as Array<keyof typeof navigation>;
 const tabHash = (tab: Tab) => tab === "zoom" ? "#meetings" : `#${tab}`;
 export const tabFromHash = (hash: string) => hash === "#zoom" || hash === "#transcription" ? "zoom" :
-  tabs.find((item) => hash === tabHash(item)) ?? "preview";
+  hash === "#transcripts" ? "transcripts" : tabs.find((item) => hash === tabHash(item)) ?? defaultTab;
+const isPopup = (tab: Tab): tab is Exclude<Tab, AudioTab> => tab === "settings" || tab === "transcripts";
 
 function useNavigation(startTab: Tab) {
-  const [tab, setTab] = useState<AudioTab>(startTab === "settings" ? "preview" : startTab);
-  const [settingsOpen, setSettingsOpen] = useState(startTab === "settings");
+  const [tab, setTab] = useState<AudioTab>(isPopup(startTab) ? defaultTab : startTab);
+  const [popup, setPopup] = useState(isPopup(startTab) ? startTab : null);
   const [settingsOpened, setSettingsOpened] = useState(startTab === "settings");
+
+  function show(next: Tab) {
+    setPopup(isPopup(next) ? next : null);
+    if (!isPopup(next)) setTab(next);
+    if (next === "settings") setSettingsOpened(true);
+  }
+
   useEffect(() => {
-    const navigate = () => {
-      const next = tabFromHash(location.hash);
-      setSettingsOpen(next === "settings");
-      if (next === "settings") setSettingsOpened(true);
-      else setTab(next);
-    };
+    const navigate = () => show(tabFromHash(location.hash));
     window.addEventListener("popstate", navigate);
     window.addEventListener("hashchange", navigate);
     return () => {
@@ -41,22 +46,17 @@ function useNavigation(startTab: Tab) {
   function open(next: Tab, event?: MouseEvent<HTMLAnchorElement>) {
     if (event?.metaKey || event?.ctrlKey || event?.shiftKey || event?.altKey) return;
     event?.preventDefault();
-    setSettingsOpen(next === "settings");
-    if (next === "settings") {
-      setSettingsOpened(true);
-      if (location.hash !== tabHash(next)) history.replaceState(null, "", tabHash(next));
-    } else {
-      if (location.hash !== tabHash(next)) history.pushState(null, "", tabHash(next));
-      setTab(next);
-    }
+    show(next);
+    const hash = tabHash(next);
+    if (location.hash !== hash) history[isPopup(next) ? "replaceState" : "pushState"](null, "", hash);
   }
 
-  function closeSettings() {
-    setSettingsOpen(false);
-    if (location.hash === tabHash("settings")) history.replaceState(null, "", tabHash(tab));
+  function closePopup() {
+    setPopup(null);
+    if (popup && location.hash === tabHash(popup)) history.replaceState(null, "", tabHash(tab));
   }
 
-  return { tab, settingsOpen, settingsOpened, open, closeSettings };
+  return { tab, popup, settingsOpened, open, closePopup };
 }
 
 type SettingsWindow =
@@ -142,17 +142,20 @@ function SettingsSurface({ panel, error, standalone, open, close, recording }: {
   }}>{contents}</dialog>;
 }
 
-export function App({ send, demo, startTab = "preview", rememberSettings, windowControls, nativeSettings }: {
+export function App({ send, demo, startTab = defaultTab, rememberSettings, windowControls, nativeSettings, openNativeHistory }: {
   send: Send; demo: boolean; startTab?: Tab;
   rememberSettings?: (update: Partial<SavedSettings>) => void;
   windowControls?: { minimize(): Promise<void>; close(): Promise<void> };
   nativeSettings?: SettingsWindow;
+  openNativeHistory?: () => Promise<void>;
 }) {
-  const { tab, settingsOpen, settingsOpened, open, closeSettings } = useNavigation(startTab);
+  const { tab, popup, settingsOpened, open, closePopup } = useNavigation(startTab);
+  const settingsOpen = popup === "settings";
   const standaloneSettings = nativeSettings?.kind === "popup";
   const [settings, setSettings] = useState(defaults);
   const [devices, setDevices] = useState<Devices>({ inputs: [], outputs: [] });
   const [session, setSession] = useState<AudioStatus>({ mode: null, message: "Audio stopped" });
+  const [demoDock, setDemoDock] = useState<"ready" | "open" | "closed">("ready");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [recording, setRecording] = useState(false);
@@ -160,6 +163,7 @@ export function App({ send, demo, startTab = "preview", rememberSettings, window
   const [error, setError] = useState("");
   const nativePopup = useNativeSettings(nativeSettings, setError, setLoading);
   const zoomControlsUpdate = useRef(Promise.resolve());
+  const documentsTrigger = useRef<HTMLElement>(null);
 
   async function run(task: () => Promise<void>) {
     setBusy(true);
@@ -175,6 +179,7 @@ export function App({ send, demo, startTab = "preview", rememberSettings, window
   };
 
   function navigate(tab: Tab, event?: MouseEvent<HTMLAnchorElement>) {
+    if (demo && tab === "zoom") setDemoDock("ready");
     if (tab !== "settings" || nativeSettings?.kind !== "owner") {
       open(tab, event);
       return;
@@ -207,7 +212,7 @@ export function App({ send, demo, startTab = "preview", rememberSettings, window
 
   useAudioPolling(demo, loading || busy, send, setSession, setSettings, setError);
 
-  const zoomOpen = tab === "zoom" && !settingsOpen && !nativePopup.visible;
+  const zoomOpen = tab === "zoom" && !popup && !nativePopup.visible;
   const zoomLive = session.mode === "zoom";
   const zoomReady = !loading && !recording && Boolean(settings.projectKey) && zoomRoutesReady(settings, devices);
   const zoomSetup = zoomOpen && zoomReady ? settings.zoom : null;
@@ -244,13 +249,18 @@ export function App({ send, demo, startTab = "preview", rememberSettings, window
         const { microphone, headphones } = settings.zoom;
         setSession(await send({ action: "start_preview", selection: { input: microphone, output: headphones } }));
       }
-      else setSession(await send({ action: "start_zoom", setup: settings.zoom }));
+      else {
+        const next = await send({ action: "start_zoom", setup: settings.zoom });
+        setSession(next);
+        if (demo && next.mode === "zoom") setDemoDock("open");
+      }
     });
   }
 
   const audioBusy = loading || busy || recording;
-  const hideMain = demo && zoomLive;
-  useDemoZoomShortcut(demo && (zoomOpen || zoomLive), () => {
+  const hideMain = demoDock === "open";
+  const showDemoDock = demo && demoDock !== "closed" && (zoomOpen || zoomLive || hideMain);
+  useDemoZoomShortcut(showDemoDock, () => {
     if (audioBusy || session.mode === "preview") return;
     void run(async () => {
       change({ languages: await send({ action: "toggle_zoom_language" }) });
@@ -261,7 +271,7 @@ export function App({ send, demo, startTab = "preview", rememberSettings, window
     if (nativeSettings?.kind === "popup") {
       if (!recording) nativePopup.close();
     } else {
-      closeSettings();
+      closePopup();
     }
   }
 
@@ -280,6 +290,11 @@ export function App({ send, demo, startTab = "preview", rememberSettings, window
       <div className="window-title" data-tauri-drag-region={windowControls ? "" : undefined}>
         Voice Bridge
       </div>
+      <DocumentsMenu trigger={documentsTrigger} showHistory={() => {
+        if (openNativeHistory) void openNativeHistory().catch(reason => setError(asMessage(reason)));
+        else open("transcripts");
+      }} />
+      <div className="app-header-spacer" aria-hidden="true" data-tauri-drag-region={windowControls ? "" : undefined} />
       <nav className="tab-bar" aria-label="Voice Bridge">
         {tabs.map((item) => <a key={item} href={tabHash(item)} data-ui={`tab-${item}`}
           aria-label={navigation[item].label} title={navigation[item].label}
@@ -298,16 +313,22 @@ export function App({ send, demo, startTab = "preview", rememberSettings, window
         </button>
       </div>}
     </header>
-    {demo && (zoomOpen || zoomLive) && <ZoomControls busy={audioBusy} live={zoomLive} canStart={zoomReady && session.mode === null}
+    {showDemoDock && <ZoomControls busy={audioBusy} live={zoomLive} canStart={zoomReady && session.mode === null}
       languages={settings.languages} changeLanguage={(key, value) => saveLanguages({ [key]: value })}
+      transcriptWarning={session.transcript_error} close={() => setDemoDock("closed")}
       toggle={() => toggle("zoom")} />}
     <main id="app-content" data-desktop={windowControls ? "" : undefined} hidden={hideMain}>
       <Audio tab={tab} demo={demo} settings={settings} devices={devices} session={session}
-        busy={audioBusy} saveLanguages={saveLanguages}
-        toggle={() => toggle(tab)} configure={() => navigate("settings")} />
+          busy={audioBusy} saveLanguages={saveLanguages}
+          toggle={() => toggle(tab)} configure={() => navigate("settings")} />
     </main>
     <AppFooter session={session} error={error} recording={recording} loading={loading} status={status} hidden={hideMain} />
     {settingsOpened && settingsPanel}
+    {popup === "transcripts" && <TranscriptHistory send={send} available={settings.transcriptsAvailable} demo={demo}
+      close={() => {
+        closePopup();
+        documentsTrigger.current?.focus();
+      }} />}
   </>;
 }
 
@@ -323,7 +344,9 @@ function useAudioPolling(demo: boolean, busy: boolean, send: Send,
       polling = true;
       void send({ action: "audio_status" }).then((next) => {
         if (!current) return;
-        if (next.message) setSession((current) => current.mode === next.mode && current.message === next.message ? current : next);
+        if (next.message) setSession((current) =>
+          current.mode === next.mode && current.message === next.message &&
+          current.transcript_error === next.transcript_error ? current : next);
         const languages = next.languages;
         if (languages) setSettings((settings) =>
           settings.languages.native === languages.native && settings.languages.outgoing === languages.outgoing &&
@@ -340,10 +363,12 @@ function AppFooter({ session, error, recording, loading, status, hidden }: {
   session: AudioStatus; error: string; recording: boolean; loading: boolean; status: string; hidden: boolean;
 }) {
   const message = recording ? "Recording a voice sample" : loading ? "Loading audio settings…" : status || session.message;
+  const warning = session.transcript_error;
+  const text = error || warning || message;
   return <footer className="status-bar" hidden={hidden}>
-    <span className={`status-item${error ? " status-bar--error" : ""}`} data-ui="audio-status" role={error ? "alert" : "status"}>
+    <span className={`status-item${error ? " status-bar--error" : ""}`} data-ui="audio-status" role={error || warning ? "alert" : "status"}>
       <span className={`status-dot${session.mode || recording ? " status-dot--active" : ""}`} aria-hidden="true" />
-      {error || message}
+      <span className="status-message" title={text}>{text}</span>
     </span>
     <p className="status-credit">Made with <span className="status-credit-heart" role="img" aria-label="love">♥</span> at{" "}
       <a href="https://cloudtechnext.net/" target="_blank" rel="noreferrer">AI Cloud Tech Next</a>
@@ -369,7 +394,7 @@ function applyDevices(settings: SavedSettings, devices: Devices): SavedSettings 
       ...zoom,
       microphone: defaultDevice(devices.inputs, zoom.microphone || (isCable(preview.input) ? "" : preview.input)),
       headphones: defaultDevice(devices.outputs, zoom.headphones || (isCable(preview.output) ? "" : preview.output)),
-      outgoing: zoom.outgoing || devices.outputs.find(({ name }) => isCable(name) && name.split(" ")[1] === "Input")?.name || "",
+      outgoing: zoom.outgoing || defaultOutgoingCable(devices),
     },
   };
 }

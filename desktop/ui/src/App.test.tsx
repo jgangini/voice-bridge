@@ -1,9 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
 import { afterAll, afterEach, beforeAll, expect, test, vi } from "vitest";
 import { App, tabFromHash } from "./App";
+import { TranscriptHistory } from "./Transcripts";
 import { demoSend } from "./bridge.demo";
-import type { Request, Send, Settings as SavedSettings } from "./bridge";
-import { ZoomControls } from "./ZoomControls";
+import type { Devices, Reply, Request, Send, Settings as SavedSettings, TranscriptEntry } from "./bridge";
+import { DesktopZoomControls, ZoomControls } from "./ZoomControls";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
 
 beforeAll(() => {
   Object.defineProperties(HTMLDialogElement.prototype, {
@@ -15,23 +20,66 @@ afterAll(() => {
   Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
   Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); history.replaceState(null, "", location.pathname); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); history.replaceState(null, "", location.pathname); });
 
 test("a busy audio output keeps Start available and shows the reason", async () => {
   const message = "The playback device is already in use. Free the selected audio output or choose another one.";
-  render(<ZoomControls live={false} canStart toggle={() => Promise.reject(message)} changeLanguage={() => {}} />);
+  render(<ZoomControls live={false} canStart toggle={() => Promise.reject(message)} close={() => {}} changeLanguage={() => {}} />);
   fireEvent.click(screen.getByRole("button", { name: "Show meeting audio controls" }));
   const start = screen.getByRole("button", { name: "Start meeting audio from the control bar" });
   fireEvent.click(start);
-  const alert = await screen.findByRole("alert", { name: message });
-  expect(alert.textContent).toBe("Device busy");
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toBe(message);
+  expect(alert.title).toBe(message);
   expect(start).toHaveProperty("disabled", false);
+});
+
+test("transcript writing warnings do not make a live meeting appear stopped", () => {
+  const warning = "The meeting transcript could not be saved.";
+  render(<ZoomControls live canStart={false} transcriptWarning={warning}
+    toggle={() => {}} close={() => {}} changeLanguage={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "Show meeting audio controls" }));
+  expect(screen.getByRole("status").textContent).toBe("Live");
+  expect(screen.getByRole("alert").textContent).toBe(warning);
+  expect(screen.getByRole("button", { name: "Stop meeting audio from the control bar" })).toHaveProperty("disabled", false);
+});
+
+test("the floating bar shows a failed live session and can start it again", async () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  const ready = { languages: { native: "es", outgoing: "pt", incoming: "es" }, live: false, canStart: true, error: null as string | null };
+  const live = { ...ready, live: true, canStart: false };
+  const failure = "Meeting audio stopped. Check the virtual cable and headphones, then press Start.";
+  let state = ready;
+  let finishStart: (value: typeof live) => void = () => {};
+  vi.mocked(invoke).mockImplementation(async (_command, args) => {
+    const { action } = (args as { request: { action: string } }).request;
+    if (action === "start") return new Promise<typeof live>(resolve => { finishStart = resolve; });
+    return action === "state" ? state : null;
+  });
+  render(<DesktopZoomControls />);
+  fireEvent.click(screen.getByRole("button", { name: "Show meeting audio controls" }));
+  const start = screen.getByRole("button", { name: "Start meeting audio from the control bar" });
+  await waitFor(() => expect(start).toHaveProperty("disabled", false));
+  fireEvent.click(start);
+  expect(screen.getByRole("status").textContent).toBe("Starting…");
+  expect(start).toHaveProperty("disabled", true);
+  await act(async () => { state = live; finishStart(live); });
+  expect(screen.getByRole("status").textContent).toBe("Live");
+
+  state = { ...ready, error: failure };
+  expect((await screen.findByRole("alert")).textContent).toBe(failure);
+  expect(screen.getByRole("status").textContent).toBe("Stopped");
+  expect(start).toHaveProperty("disabled", false);
+  fireEvent.click(start);
+  expect(screen.queryByRole("alert")).toBeNull();
+  await act(async () => { state = live; finishStart(live); });
+  expect(screen.getByRole("status").textContent).toBe("Live");
 });
 
 test("the Zoom control bar waits before folding and stays open during selection", () => {
   vi.useFakeTimers();
   try {
-    render(<ZoomControls live canStart languages={{ native: "es", outgoing: "pt" }} toggle={() => {}} changeLanguage={() => {}} />);
+    render(<ZoomControls live canStart languages={{ native: "es", outgoing: "pt", incoming: "es" }} toggle={() => {}} close={() => {}} changeLanguage={() => {}} />);
     const bar = screen.getByRole("region", { name: "Meeting audio controls" });
     const handle = within(bar).getByRole("button", { name: "Show meeting audio controls" });
     const expand = () => fireEvent.pointerEnter(bar, { pointerType: "mouse" });
@@ -67,7 +115,7 @@ test("the Zoom control bar waits before folding and stays open during selection"
   }
 });
 
-test("starting from the Zoom control bar hides the main demo until Stop", async () => {
+test("the meeting bar stays visible after Stop and only Close brings back the main view", async () => {
   render(<App send={demoSend()} demo startTab="zoom" />);
   const bar = screen.getByRole("region", { name: "Meeting audio controls" });
   const controls = within(bar);
@@ -86,7 +134,8 @@ test("starting from the Zoom control bar hides the main demo until Stop", async 
   expect(live.textContent).toBe("Live");
   expect(screen.queryByRole("main")).toBeNull();
   expect(screen.queryByRole("navigation")).toBeNull();
-  expect(stop.parentElement?.firstElementChild).toBe(live);
+  const close = controls.getByRole("button", { name: "Close meeting controls" });
+  expect(close.nextElementSibling).toBe(live);
   expect(stop.parentElement?.lastElementChild).toBe(stop);
   const source = controls.getByRole<HTMLSelectElement>("combobox", { name: "Your language" });
   const target = controls.getByRole<HTMLSelectElement>("combobox", { name: "Translate to" });
@@ -94,25 +143,78 @@ test("starting from the Zoom control bar hides the main demo until Stop", async 
   await waitFor(() => expect(source.value).toBe("pt"));
   fireEvent.change(target, { target: { value: "fr" } });
   await waitFor(() => expect(target.value).toBe("fr"));
+  const incoming = controls.getByRole<HTMLSelectElement>("combobox", { name: "Hear others in" });
+  fireEvent.change(incoming, { target: { value: "de" } });
+  await waitFor(() => expect(incoming.value).toBe("de"));
   fireEvent.click(stop);
+  await controls.findByText("Ready");
+  expect(screen.queryByRole("main")).toBeNull();
+  fireEvent.click(controls.getByRole("button", { name: "Start meeting audio from the control bar" }));
+  await controls.findByText("Live");
+  fireEvent.click(controls.getByRole("button", { name: "Stop meeting audio from the control bar" }));
+  await controls.findByText("Ready");
+  fireEvent.click(close);
   await screen.findByRole("button", { name: "Start meeting audio" });
   const page = within(screen.getByRole("main"));
   expect(page.getByRole<HTMLSelectElement>("combobox", { name: "I speak" }).value).toBe("pt");
   expect(page.getByRole<HTMLSelectElement>("combobox", { name: "Translate my voice to" }).value).toBe("fr");
-  expect(controls.getByRole("status").textContent).toBe("Ready");
+  expect(page.getByRole<HTMLSelectElement>("combobox", { name: "Hear others in" }).value).toBe("de");
+  expect(screen.queryByRole("region", { name: "Meeting audio controls" })).toBeNull();
+});
+
+test("meeting settings can send through VB-CABLE and receive through Hi-Fi Cable", async () => {
+  const backend = demoSend();
+  const hifiInput = "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)";
+  const hifiOutput = "Hi-Fi Cable Output (VB-Audio Hi-Fi Cable)";
+  const requests: Request[] = [];
+  const send: Send = async (request) => {
+    requests.push(request);
+    const reply = await backend(request);
+    if (request.action === "settings") (reply as SavedSettings).zoom.outgoing = "";
+    if (request.action === "devices") {
+      const devices = reply as Devices;
+      devices.inputs.unshift({ name: hifiOutput, is_default: true });
+      devices.outputs.unshift({ name: hifiInput, is_default: true }, { name: "CABLE In 16ch" });
+    }
+    return reply;
+  };
+  render(<App send={send} demo={false} startTab="zoom" />);
+  const start = await screen.findByRole<HTMLButtonElement>("button", { name: "Start meeting audio" });
+  await waitFor(() => expect(start.disabled).toBe(false));
+  fireEvent.click(screen.getByRole("link", { name: "Settings" }));
+  const microphone = screen.getByRole("combobox", { name: "Microphone" });
+  const headphones = screen.getByRole("combobox", { name: "Headphones" });
+  expect(within(microphone).queryByRole("option", { name: hifiOutput })).toBeNull();
+  expect(within(headphones).queryByRole("option", { name: hifiInput })).toBeNull();
+  const outgoing = screen.getByRole<HTMLSelectElement>("combobox", { name: "Send my voice via" });
+  expect(outgoing.value).toBe("CABLE Input (VB-Audio Virtual Cable)");
+  expect(within(outgoing).queryByRole("option", { name: "CABLE In 16ch" })).toBeNull();
+  const incoming = screen.getByRole<HTMLSelectElement>("combobox", { name: "Receive meeting audio via" });
+  expect(within(incoming).getByRole<HTMLOptionElement>("option", { name: hifiOutput }).value).toBe(hifiInput);
+  fireEvent.change(incoming, { target: { value: hifiInput } });
+  expect(screen.getByText("In your meeting app, use Hi-Fi Cable Input as speaker.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Close settings" }));
+  fireEvent.click(start);
+  await screen.findByRole("button", { name: "Stop meeting audio" });
+  expect(requests.find((request) => request.action === "start_zoom")?.setup).toMatchObject({
+    outgoing: "CABLE Input (VB-Audio Virtual Cable)", incoming: hifiInput,
+  });
 });
 
 test("a failed Zoom start leaves the main view visible", async () => {
   const backend = demoSend();
+  const message = "Meeting audio. The local engine does not trust the certificate authority on the Soniox connection.";
   const send: Send = async (request) => {
-    if (request.action === "start_zoom") throw new Error("The playback device is already in use.");
+    if (request.action === "start_zoom") throw new Error(message);
     return backend(request);
   };
   render(<App send={send} demo startTab="zoom" />);
   const start = await screen.findByRole<HTMLButtonElement>("button", { name: "Start meeting audio" });
   await waitFor(() => expect(start.disabled).toBe(false));
   fireEvent.click(start);
-  expect((await screen.findByRole("alert")).textContent).toBe("The playback device is already in use.");
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toBe(message);
+  expect(within(alert).getByTitle(message).textContent).toBe(message);
   expect(screen.getByRole("main")).toBeTruthy();
   expect(start.disabled).toBe(false);
 });
@@ -167,6 +269,7 @@ test("the desktop panel gives the floating bar the current route and follows aud
 test("right Ctrl alternates from the latest translation to the spoken language while live", async () => {
   render(<App send={demoSend()} demo startTab="zoom" />);
   const bar = within(screen.getByRole("region", { name: "Meeting audio controls" }));
+  fireEvent.click(bar.getByRole("button", { name: "Show meeting audio controls" }));
   const target = bar.getByRole<HTMLSelectElement>("combobox", { name: "Translate to" });
   const down = (code: string, repeat = false) => fireEvent.keyDown(window, { code, repeat });
   const up = (code: string) => fireEvent.keyUp(window, { code });
@@ -281,7 +384,7 @@ test("Browser Preview and Zoom share languages and demo session controls", async
   const backend = demoSend();
   const requests: Request[] = [];
   const send: Send = (request) => { requests.push(request); return backend(request); };
-  render(<App send={send} demo />);
+  render(<App send={send} demo startTab="preview" />);
   fireEvent.click(screen.getByRole("link", { name: "Settings" }));
   const audioDevices = within(await screen.findByRole("region", { name: "Audio devices and meeting routes" }));
   const previewMic = audioDevices.getByRole("combobox", { name: /^Microphone$/ });
@@ -309,6 +412,8 @@ test("Browser Preview and Zoom share languages and demo session controls", async
   fireEvent.click(screen.getByRole("link", { name: "Meetings" }));
   expect(screen.queryByRole("complementary")).toBeNull();
   const bar = () => within(screen.getByRole("region", { name: "Meeting audio controls" }));
+  const expandBar = () => fireEvent.click(bar().getByRole("button", { name: "Show meeting audio controls" }));
+  expandBar();
   expect(screen.getByRole("button", { name: "Start meeting audio" })).toHaveProperty("disabled", true);
   expect(bar().getByRole("button", { name: "Start meeting audio from the control bar" })).toHaveProperty("disabled", true);
   expect(bar().getByText("Not ready")).toBeTruthy();
@@ -316,11 +421,12 @@ test("Browser Preview and Zoom share languages and demo session controls", async
   fireEvent.click(screen.getByRole("button", { name: "Stop preview" }));
   await screen.findByRole("button", { name: "Start preview" });
   fireEvent.click(screen.getByRole("link", { name: "Meetings" }));
+  expandBar();
   expect(bar().getByRole<HTMLSelectElement>("combobox", { name: "Your language" }).value).toBe("en");
   expect(bar().getByText("Ready")).toBeTruthy();
   expect(screen.queryByRole("combobox", { name: "Send my voice via" })).toBeNull();
   expect(screen.queryByRole("combobox", { name: "Receive meeting audio via" })).toBeNull();
-  const listenLanguage = screen.getByRole<HTMLSelectElement>("combobox", { name: "Hear others in" });
+  const listenLanguage = within(screen.getByRole("main")).getByRole<HTMLSelectElement>("combobox", { name: "Hear others in" });
   fireEvent.change(listenLanguage, { target: { value: "pt" } });
   await waitFor(() => expect(listenLanguage.value).toBe("pt"));
   expect(requests).toContainEqual({ action: "save_languages", languages: { incoming: "pt" } });
@@ -334,6 +440,7 @@ test("Browser Preview and Zoom share languages and demo session controls", async
   expect(screen.getByRole("combobox", { name: "Receive meeting audio via" })).toBeTruthy();
   fireEvent.click(screen.getByRole("link", { name: "Meetings" }));
   fireEvent.click(screen.getByRole("button", { name: "Start meeting audio" }));
+  expandBar();
   await bar().findByText("Live");
   expect(requests.find(request => request.action === "start_zoom")?.setup).toMatchObject({
     microphone: "USB microphone", headphones: "USB headphones",
@@ -341,8 +448,10 @@ test("Browser Preview and Zoom share languages and demo session controls", async
   expect(screen.queryByRole("navigation")).toBeNull();
   expect(mic).toHaveProperty("disabled", true);
   fireEvent.click(bar().getByRole("button", { name: "Stop meeting audio from the control bar" }));
+  await bar().findByText("Ready");
+  expect(screen.queryByRole("main")).toBeNull();
+  fireEvent.click(bar().getByRole("button", { name: "Close meeting controls" }));
   await screen.findByRole("button", { name: "Start meeting audio" });
-  expect(bar().getByText("Ready")).toBeTruthy();
 });
 
 test("voice navigation exposes Meetings and accepts legacy meeting links", async () => {
@@ -350,13 +459,164 @@ test("voice navigation exposes Meetings and accepts legacy meeting links", async
   await screen.findByDisplayValue("snx_proj_demo••••");
   const nav = within(screen.getByRole("navigation"));
   const links = nav.getAllByRole("link");
-  expect(links.map(link => link.getAttribute("aria-label"))).toEqual(["Preview", "Meetings", "Settings"]);
+  expect(links.map(link => link.getAttribute("aria-label"))).toEqual(["Meetings", "Preview", "Settings"]);
   for (const link of links) expect(link.querySelector("img")?.getAttribute("src")).toMatch(/\.svg\b/);
   expect(screen.queryByText(/OpenAI API Key/i)).toBeNull();
   expect(tabFromHash("#transcription")).toBe("zoom");
   expect(tabFromHash("#zoom")).toBe("zoom");
   expect(tabFromHash("#meetings")).toBe("zoom");
+  expect(tabFromHash("")).toBe("zoom");
+  expect(tabFromHash("#preview")).toBe("preview");
+  expect(tabFromHash("#transcripts")).toBe("transcripts");
   expect(nav.getByRole("link", { name: "Meetings" }).getAttribute("href")).toBe("#meetings");
+});
+
+test("meeting start leaves transcript capture to the native engine", async () => {
+  const backend = demoSend();
+  const requests: Request[] = [];
+  const send: Send = async (request) => {
+    requests.push(request);
+    const reply = await backend(request);
+    if (request.action === "settings") (reply as SavedSettings).transcriptsAvailable = true;
+    return reply;
+  };
+  render(<App send={send} demo={false} startTab="zoom" />);
+  const start = await screen.findByRole<HTMLButtonElement>("button", { name: "Start meeting audio" });
+  await waitFor(() => expect(start.disabled).toBe(false));
+  expect(screen.queryByRole("checkbox", { name: "Save transcript" })).toBeNull();
+  const dockConfig = () => requests.filter(request => request.action === "configure_zoom_controls").at(-1);
+  await waitFor(() => expect(dockConfig()?.setup).toBeTruthy());
+  const setup = dockConfig()?.setup;
+  expect(dockConfig()).toStrictEqual({ action: "configure_zoom_controls", show: true, setup });
+
+  fireEvent.click(start);
+  await screen.findByRole("button", { name: "Stop meeting audio" });
+  expect(requests.find(request => request.action === "start_zoom")).toStrictEqual({ action: "start_zoom", setup });
+  fireEvent.click(screen.getByText("Documents", { selector: "summary" }));
+  fireEvent.click(screen.getByRole("button", { name: "History" }));
+  expect(await screen.findByText("Saved transcripts appear here after your meetings.")).toBeTruthy();
+});
+
+test("Documents history lists and reads saved meetings in the same dialog", async () => {
+  const backend = demoSend();
+  const reads: string[] = [];
+  const downloads: string[] = [];
+  const objectUrl = vi.fn(() => "blob:transcript-test");
+  vi.stubGlobal("URL", Object.assign(class extends URL {}, {
+    createObjectURL: objectUrl,
+    revokeObjectURL: vi.fn(),
+  }));
+  const clicked = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  const timestamp = new Date(2026, 10, 29, 9, 8, 7).getTime();
+  const olderId = `${timestamp - 60_000}-1-0`;
+  const latestId = `${timestamp}-1-0`;
+  const turns: Omit<TranscriptEntry, "schema_version" | "session_id" | "seq">[] = [
+    { at_ms: timestamp, direction: "outgoing", segment_id: 1, kind: "original", text: "Buenos días", language: "es" },
+    { at_ms: timestamp + 1000, direction: "incoming", segment_id: 2, kind: "original", text: "Olá", language: "pt", speaker: "1" },
+    { at_ms: timestamp + 2000, direction: "outgoing", segment_id: 1, kind: "translation", text: "Bom dia", language: "pt", voice: "Joe" },
+    { at_ms: timestamp + 3000, direction: "outgoing", segment_id: 1, kind: "synthesis_complete", voice: "Joe" },
+    { at_ms: timestamp + 4000, direction: "incoming", segment_id: 3, kind: "translation", text: "Otro hablante", language: "es", speaker: "2" },
+    { at_ms: timestamp + 5000, direction: "incoming", segment_id: 4, kind: "translation", text: "Segmento distinto", language: "es", speaker: "1" },
+  ];
+  const entries: TranscriptEntry[] = turns.map((turn, index) => ({
+    ...turn, schema_version: 1, session_id: latestId, seq: index + 1,
+  }));
+  const raw = entries.map(entry => JSON.stringify(entry) + "\n").join("");
+  const send: Send = async <R extends Request>(request: R) => {
+    if (request.action === "list_transcripts") return [
+      { id: latestId, modified_ms: timestamp, bytes: 930 },
+      { id: olderId, modified_ms: timestamp - 60_000, bytes: 0 },
+    ] as Reply<R["action"]>;
+    if (request.action === "read_transcript") {
+      reads.push(request.id);
+      return (request.id === latestId ? entries : []) as Reply<R["action"]>;
+    }
+    if (request.action === "download_transcript") {
+      downloads.push(request.id);
+      return raw as Reply<R["action"]>;
+    }
+    return backend(request);
+  };
+  render(<App send={send} demo startTab="zoom" />);
+  const documents = screen.getByText("Documents", { selector: "summary" });
+  fireEvent.click(documents);
+  fireEvent.click(screen.getByRole("button", { name: "History" }));
+  expect(location.hash).toBe("#transcripts");
+  const dialog = screen.getByRole("dialog", { name: "History" });
+  const historyView = within(dialog);
+  const saved = within(await historyView.findByRole("list", { name: "Saved meetings" }));
+  expect(saved.getAllByRole("button").map(item => item.textContent)).toEqual([
+    "2026-11-29 09:08:07", "2026-11-29 09:07:07",
+  ]);
+  expect(reads).toEqual([]);
+  expect(historyView.queryByRole("searchbox")).toBeNull();
+  fireEvent.click(saved.getByRole("button", { name: "2026-11-29 09:08:07" }));
+  const log = within(await historyView.findByRole("list", { name: "Transcript entries" }));
+  for (const text of ["Buenos días", "Bom dia", "2026-11-29 09:08:09"]) {
+    expect(log.getByText(text)).toBeTruthy();
+  }
+  const blocks = log.getAllByRole("listitem");
+  expect(log.queryByText("Synthesis complete")).toBeNull();
+  expect(blocks).toHaveLength(4);
+  expect(blocks[0].textContent).toMatch(/09:08:07ESYouBuenos días.*09:08:09PTYouBom dia/);
+  expect(within(blocks[1]).getByText("Voice 1")).toBeTruthy();
+  expect(within(blocks[2]).getByText("Voice 2")).toBeTruthy();
+  expect(blocks[1].textContent).toContain("Olá");
+  expect(blocks[2].textContent).toContain("Otro hablante");
+  expect(blocks[3].textContent).toContain("Segmento distinto");
+  expect(screen.getByRole("dialog", { name: "Transcript" })).toBe(dialog);
+  fireEvent.click(historyView.getByRole("button", { name: "Download transcript" }));
+  await waitFor(() => expect(clicked).toHaveBeenCalledOnce());
+  expect(downloads).toEqual([latestId]);
+  expect(clicked.mock.instances[0]).toHaveProperty("download", `${latestId}.jsonl`);
+  expect(objectUrl.mock.calls).toEqual([[expect.objectContaining({ size: new Blob([raw]).size })]]);
+  expect(historyView.queryByRole("searchbox")).toBeNull();
+  fireEvent.click(historyView.getByRole("button", { name: "Back to history" }));
+  expect(screen.getByRole("dialog", { name: "History" })).toBe(dialog);
+  fireEvent.click(historyView.getByRole("button", { name: "2026-11-29 09:07:07" }));
+  expect(await historyView.findByText("This transcript has no entries yet.")).toBeTruthy();
+  expect(reads).toEqual([latestId, olderId]);
+
+  fireEvent.click(historyView.getByRole("button", { name: "Close transcript history" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(location.hash).toBe("#meetings");
+  expect(document.activeElement).toBe(documents);
+  expect(screen.getByRole("heading", { name: "Meeting audio" })).toBeTruthy();
+});
+
+test("a direct transcript history link opens the dialog over Meetings", async () => {
+  history.replaceState(null, "", "#transcripts");
+  render(<App send={demoSend()} demo startTab={tabFromHash(location.hash)} />);
+  const dialog = screen.getByRole("dialog", { name: "History" });
+  expect(await within(dialog).findByText("The browser demo has no saved transcripts.")).toBeTruthy();
+  fireEvent(dialog, new Event("cancel", { cancelable: true }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(location.hash).toBe("#meetings");
+});
+
+test("the desktop Documents menu opens a separate history window", async () => {
+  const openNativeHistory = vi.fn(async () => {});
+  render(<App send={demoSend()} demo={false} openNativeHistory={openNativeHistory} />);
+  fireEvent.click(screen.getByText("Documents", { selector: "summary" }));
+  fireEvent.click(screen.getByRole("button", { name: "History" }));
+  expect(openNativeHistory).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole("heading", { name: "Meeting audio" })).toBeTruthy();
+  expect(location.hash).toBe("");
+});
+
+test("the standalone history loads only transcript data and closes with Escape", async () => {
+  const backend = demoSend();
+  const requests: string[] = [];
+  const send: Send = async request => { requests.push(request.action); return backend(request); };
+  const close = vi.fn(async () => {});
+  render(<TranscriptHistory send={send} demo={false} standalone close={close} />);
+  const window = screen.getByRole("main", { name: "History" });
+  await within(window).findByText("Saved transcripts appear here after your meetings.");
+  expect(requests).toEqual(["list_transcripts"]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(close).toHaveBeenCalledOnce();
 });
 
 test("Settings opens as a dialog above Meetings and dismisses back to it", async () => {
@@ -398,7 +658,7 @@ test("the desktop header opens an independent Settings window and refreshes on c
     return reply;
   };
   const open = vi.fn(async () => {});
-  render(<App send={send} demo={false} nativeSettings={{
+  render(<App send={send} demo={false} startTab="preview" nativeSettings={{
     kind: "owner", open, onClose: async callback => { onClose = callback; return () => {}; },
   }} />);
   const preview = await screen.findByRole<HTMLButtonElement>("button", { name: "Start preview" });

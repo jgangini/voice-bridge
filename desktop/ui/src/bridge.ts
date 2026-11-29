@@ -9,7 +9,22 @@ export type Device = { name: string; sample_rate?: number; is_default?: boolean 
 export type Devices = { inputs: Device[]; outputs: Device[] };
 export type Voice = { id: string; name: string; status: string };
 export type Balance = { available: number; used: number; invoiced: boolean; exhausted: boolean };
-export type AudioStatus = { mode: "preview" | "zoom" | null; message: string; languages?: Languages };
+export type AudioStatus = { mode: "preview" | "zoom" | null; message: string; languages?: Languages; transcript_error?: string };
+export type TranscriptSummary = { id: string; modified_ms: number; bytes: number };
+export type TranscriptEntry = {
+  schema_version: 1;
+  session_id: string;
+  seq: number;
+  segment_id: number;
+  at_ms: number;
+  timestamp_utc?: string;
+  direction: "outgoing" | "incoming";
+  kind: "original" | "translation" | "synthesis_complete";
+  text?: string;
+  speaker?: string;
+  language?: string;
+  voice?: string;
+};
 export type Settings = {
   projectKey: string | null;
   balanceKey: boolean;
@@ -17,6 +32,7 @@ export type Settings = {
   languages: Languages;
   preview: Selection;
   zoom: ZoomSetup;
+  transcriptsAvailable?: boolean;
 };
 
 type Contract = {
@@ -33,6 +49,9 @@ type Contract = {
   start_preview: [{ selection: Selection }, AudioStatus];
   start_zoom: [{ setup: ZoomSetup }, AudioStatus];
   configure_zoom_controls: [{ show: boolean; setup: ZoomSetup | null }, null];
+  list_transcripts: [object, TranscriptSummary[]];
+  read_transcript: [{ id: string }, TranscriptEntry[]];
+  download_transcript: [{ id: string }, string];
   stop_audio: [object, AudioStatus];
   audio_status: [object, AudioStatus];
   choose_audio: [object, string | null];

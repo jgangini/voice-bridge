@@ -1,0 +1,11 @@
+{
+  "identifier": "history",
+  "description": "The local History window reads saved transcripts and manages its own window.",
+  "local": true,
+  "windows": ["history"],
+  "permissions": [
+    "allow-voice-bridge",
+    "core:window:allow-start-dragging",
+    "core:window:allow-close"
+  ]
+}

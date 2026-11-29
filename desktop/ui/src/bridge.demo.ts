@@ -106,6 +106,9 @@ export function demoSend(scenario: string | null = null, remember = false) {
       case "stop_audio": return status = { mode: null, message: "Audio stopped" };
       case "audio_status": return { ...status, languages: { ...settings.languages } };
       case "configure_zoom_controls": return null;
+      case "list_transcripts":
+      case "read_transcript": return [];
+      case "download_transcript": throw new Error("The browser demo has no saved transcripts.");
       case "choose_audio": return audio = "studio-sample.wav";
       case "start_recording": return null;
       case "finish_recording": return audio = "Voice sample recorded";

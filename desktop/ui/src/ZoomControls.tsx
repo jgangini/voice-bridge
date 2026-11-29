@@ -5,8 +5,35 @@ import type { Languages } from "./bridge";
 import { Picker } from "./controls";
 import microphoneIcon from "../../assets/lucide-mic.svg?no-inline";
 
-type LanguageField = "native" | "outgoing";
-type DesktopZoomState = { languages: Languages; live: boolean; canStart: boolean };
+type DesktopZoomState = {
+  languages: Languages; live: boolean; canStart: boolean; error: string | null; transcriptError?: string | null;
+};
+type ControlAction = "Starting…" | "Stopping…" | "other";
+
+function controlNotice(pending: ControlAction | null, live: boolean, requestError: string,
+  failure?: string | null, transcriptWarning?: string | null) {
+  const error = requestError || (live ? "" : failure);
+  const message = pending ? "" : error || transcriptWarning || "";
+  return { failed: Boolean(error), message };
+}
+
+function audioStatusLabel(action: ControlAction | null, live: boolean, canStart: boolean, failed: boolean) {
+  if (action && action !== "other") return action;
+  if (live) return "Live";
+  if (failed) return "Stopped";
+  return canStart ? "Ready" : "Not ready";
+}
+
+function useControlWindowSize(floating: boolean, folded: boolean, showError: boolean) {
+  useEffect(() => {
+    if (!floating) return;
+    const delay = folded && !window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 150 : 0;
+    const timer = window.setTimeout(() => {
+      void invoke("zoom_control", { request: { action: "set_folded", folded, show_error: showError } }).catch(() => {});
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [floating, folded, showError]);
+}
 
 export function useDemoZoomShortcut(enabled: boolean, toggle: () => void) {
   const onTap = useEffectEvent(toggle);
@@ -41,21 +68,28 @@ export function useDemoZoomShortcut(enabled: boolean, toggle: () => void) {
   }, [enabled]);
 }
 
-export function ZoomControls({ toggle, languages, changeLanguage, busy = false, floating = false, live, canStart }: {
+export function ZoomControls({
+  toggle, close, languages, changeLanguage, busy = false, floating = false, live, canStart, failure, transcriptWarning,
+}: {
   toggle: () => void | Promise<unknown>;
-  languages?: Pick<Languages, LanguageField>;
-  changeLanguage: (key: LanguageField, value: string) => void | Promise<unknown>;
+  close: () => void | Promise<unknown>;
+  languages?: Languages;
+  changeLanguage: (key: keyof Languages, value: string) => void | Promise<unknown>;
   busy?: boolean;
   floating?: boolean;
   live: boolean;
   canStart: boolean;
+  failure?: string | null;
+  transcriptWarning?: string | null;
 }) {
-  const [pending, setPending] = useState(false);
+  const [pending, setPending] = useState<ControlAction | null>(null);
   const [error, setError] = useState("");
   const [folded, setFolded] = useState(true);
   const [hovered, setHovered] = useState(false);
   const [focusHeld, setFocusHeld] = useState(false);
   const controls = useRef<HTMLElement>(null);
+  const { failed, message } = controlNotice(pending, live, error, failure, live ? transcriptWarning : undefined);
+  const showMessage = Boolean(message);
 
   useEffect(() => {
     const releaseFocus = () => setFocusHeld(false);
@@ -81,33 +115,28 @@ export function ZoomControls({ toggle, languages, changeLanguage, busy = false, 
   }, [floating]);
 
   useEffect(() => {
-    if (folded || hovered || focusHeld || pending) return;
+    if (folded || hovered || focusHeld || pending || showMessage) return;
     const timer = window.setTimeout(() => setFolded(true), 3000);
     return () => window.clearTimeout(timer);
-  }, [folded, hovered, focusHeld, pending]);
+  }, [folded, hovered, focusHeld, pending, showMessage]);
 
-  useEffect(() => {
-    if (!floating) return;
-    const delay = folded && !window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 150 : 0;
-    const timer = window.setTimeout(() => {
-      void invoke("zoom_control", { request: { action: "set_folded", folded } }).catch(() => {});
-    }, delay);
-    return () => window.clearTimeout(timer);
-  }, [floating, folded]);
+  useControlWindowSize(floating, folded, showMessage);
 
-  async function act(action: () => void | Promise<unknown>) {
-    setPending(true);
+  async function act(action: () => void | Promise<unknown>, kind: ControlAction = "other") {
+    setPending(kind);
     setError("");
     try { await action(); }
     catch (failure) {
       setError(typeof failure === "string" ? failure : failure instanceof Error ? failure.message : "The audio action failed.");
     }
-    finally { setPending(false); }
+    finally { setPending(null); }
   }
 
-  const locked = busy || pending;
+  const locked = busy || pending !== null;
+  const languageLocked = locked || !languages;
   return <section ref={controls} className={`zoom-controls zoom-controls--${floating ? "window" : "browser"}`}
     aria-label="Meeting audio controls" data-live={live || undefined} data-folded={folded || undefined}
+    data-error={showMessage || undefined}
     onPointerEnter={(event) => {
       if (event.pointerType === "touch") return;
       setHovered(true);
@@ -125,24 +154,30 @@ export function ZoomControls({ toggle, languages, changeLanguage, busy = false, 
     <button type="button" className="zoom-controls-handle" aria-label="Show meeting audio controls"
       aria-expanded={!folded} aria-controls="zoom-controls-panel"
       onFocus={() => setFolded(false)} onClick={() => setFolded(false)} />
-    <div className="zoom-controls-panel" id="zoom-controls-panel">
-    {error ? <span className="zoom-controls-status" role="alert" title={error} aria-label={error}>
-        {error.includes("already in use") ? "Device busy" : "Try again"}
-      </span>
-      : <span className="zoom-controls-status" role="status">
-        <span aria-hidden="true" className={`status-dot${live ? " status-dot--active" : ""}`} />
-        {live ? "Live" : canStart ? "Ready" : "Not ready"}
-      </span>}
+    <div className="zoom-controls-panel" id="zoom-controls-panel" aria-hidden={folded || undefined} inert={folded || undefined}>
+    <button type="button" className="chrome-button zoom-controls-close"
+      aria-label="Close meeting controls" title="Close meeting controls"
+      disabled={locked} onClick={() => void act(close)}>
+      <span className="close-mark" aria-hidden="true" />
+    </button>
+    <span className="zoom-controls-status" role="status">
+      <span aria-hidden="true" className={`status-dot${live ? " status-dot--active" : ""}`} />
+      {audioStatusLabel(pending, live, canStart, failed)}
+    </span>
     <Picker id="zoom-bar-source" label="Your language" language value={languages?.native ?? ""}
-      disabled={locked || !languages} onChange={(value) => void act(() => changeLanguage("native", value))} />
+      disabled={languageLocked} onChange={(value) => void act(() => changeLanguage("native", value))} />
     <Picker id="zoom-bar-target" label="Translate to" language value={languages?.outgoing ?? ""}
-      disabled={locked || !languages} onChange={(value) => void act(() => changeLanguage("outgoing", value))} />
+      disabled={languageLocked} onChange={(value) => void act(() => changeLanguage("outgoing", value))} />
+    <Picker id="zoom-bar-listening-language" label="Hear others in" language value={languages?.incoming ?? ""}
+      disabled={languageLocked} onChange={(value) => void act(() => changeLanguage("incoming", value))} />
     <button type="button" className={live ? "zoom-controls-action" : "zoom-controls-action primary"}
       aria-label={live ? "Stop meeting audio from the control bar" : "Start meeting audio from the control bar"}
-      disabled={locked || (!live && !canStart)} onClick={() => void act(toggle)}>
+      disabled={locked || (!live && !canStart)} onClick={() => void act(toggle, live ? "Stopping…" : "Starting…")}>
       {live ? <span className="stop-icon" aria-hidden="true" /> : <img src={microphoneIcon} alt="" />}
       {live ? "Stop" : "Start"}
     </button>
+    {showMessage && <p className="zoom-controls-alert status-message" data-warning={!failed || undefined}
+      role="alert" title={message}>{message}</p>}
     </div>
   </section>;
 }
@@ -167,17 +202,18 @@ export function DesktopZoomControls() {
     return () => { current = false; window.clearTimeout(timer); };
   }, [saving]);
 
-  async function changeLanguage(key: LanguageField, language: string) {
+  async function changeLanguage(field: keyof Languages, language: string) {
     setSaving(true);
     try {
-      const action = key === "native" ? "set_spoken_language" : "set_outgoing_language";
-      const languages = await invoke<Languages>("zoom_control", { request: { action, language } });
+      const languages = await invoke<Languages>("zoom_control", { request: { action: "set_language", field, language } });
       setState((current) => current && { ...current, languages });
     } finally { setSaving(false); }
   }
 
   return <ZoomControls floating live={state?.live ?? false} canStart={state?.canStart ?? false}
-    busy={saving} languages={state?.languages} changeLanguage={changeLanguage}
+    busy={saving} languages={state?.languages} changeLanguage={changeLanguage} failure={state?.error}
+    transcriptWarning={state?.transcriptError}
+    close={() => invoke("zoom_control", { request: { action: "close" } })}
     toggle={async () => {
       setSaving(true);
       try {

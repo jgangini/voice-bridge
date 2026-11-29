@@ -51,20 +51,35 @@ pub struct Selection {
 pub struct Cable(&'static str);
 
 impl Cable {
+    pub(super) const STANDARD: Self = Self("CABLE");
+    pub(super) const HI_FI: Self = Self("HI-FI CABLE");
+
     pub fn of(name: &str) -> Option<Self> {
-        let mut words = name.split_ascii_whitespace();
-        let cable = words.next()?;
-        let side = words.next()?;
-        if !["Input", "Output", "In", "Out"]
+        let (cable, side) = Self::endpoint(name)?;
+        ["Input", "Output", "In", "Out"]
             .iter()
             .any(|word| side.eq_ignore_ascii_case(word))
-        {
-            return None;
-        }
-        ["CABLE", "CABLE-A", "CABLE-B", "CABLE-C", "CABLE-D"]
-            .into_iter()
-            .find(|label| cable.eq_ignore_ascii_case(label))
-            .map(Self)
+            .then_some(cable)
+    }
+
+    pub(super) fn playback(name: &str) -> Option<Self> {
+        let (cable, side) = Self::endpoint(name)?;
+        side.eq_ignore_ascii_case("Input").then_some(cable)
+    }
+
+    fn endpoint(name: &str) -> Option<(Self, &str)> {
+        [
+            Self::STANDARD, Self("CABLE-A"), Self("CABLE-B"),
+            Self("CABLE-C"), Self("CABLE-D"), Self::HI_FI,
+        ]
+        .into_iter()
+        .find_map(|cable| {
+            let label = cable.0;
+            let prefix = name.get(..label.len())?;
+            let tail = name.get(label.len()..)?.strip_prefix(' ')?;
+            prefix.eq_ignore_ascii_case(label)
+                .then_some((cable, tail.split_ascii_whitespace().next()?))
+        })
     }
 
     fn reserve(self) -> Result<OwnedHandle, String> {
@@ -128,7 +143,7 @@ impl Devices {
             return Err("Choose physical headphones for translated meeting audio.".into());
         }
         let listen = Cable::of(&incoming.input)
-            .ok_or("Choose a VB-CABLE recording device for meeting audio.")?;
+            .ok_or("Choose a virtual cable recording device for meeting audio.")?;
         if send == Some(listen) {
             return Err("Your voice and meeting audio need different virtual cables.".into());
         }
@@ -141,6 +156,7 @@ impl Devices {
                 "Windows could not find the playback end of the meeting audio cable.".into(),
             );
         }
+        self.check_hifi_rates(listen)?;
         Ok((send, Some(listen)))
     }
 
@@ -149,11 +165,27 @@ impl Devices {
         if Cable::of(&route.input).is_some() {
             return Err("Choose a physical microphone for your voice.".into());
         }
-        let send = Cable::of(&route.output).ok_or("Choose a VB-CABLE playback device for your voice.")?;
+        let send = Cable::of(&route.output).ok_or("Choose a virtual cable playback device for your voice.")?;
         if !self.inputs.iter().any(|device| Cable::of(&device.name) == Some(send)) {
             return Err("Windows could not find the recording end of your voice cable.".into());
         }
+        self.check_hifi_rates(send)?;
         Ok(send)
+    }
+
+    fn check_hifi_rates(&self, cable: Cable) -> Result<(), String> {
+        if cable != Cable::HI_FI {
+            return Ok(());
+        }
+        for endpoint in self.inputs.iter().chain(&self.outputs) {
+            if Cable::of(&endpoint.name) == Some(cable) && endpoint.sample_rate != Some(48000) {
+                return Err(format!(
+                    "Set {} to 48,000 Hz in Windows audio settings. Both ends of Hi-Fi Cable need the same rate.",
+                    endpoint.name
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -203,9 +235,15 @@ impl Project {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .ok_or("Could not locate the Windows user profile.")?;
-        Self::from_executable(
+        let mut project = Self::from_executable(
             &local.join("Programs/VoiceBridge/bin/soniox-voice-bridge-ui.exe"),
-        )
+        )?;
+        let development_engine =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/soniox-bridge.exe");
+        if project.is_native() && development_engine.is_file() {
+            project.bundled_engine = Some(development_engine);
+        }
+        Ok(project)
     }
 
     pub fn locate() -> Result<Self, String> {
@@ -276,7 +314,7 @@ impl Project {
         self.installed
     }
 
-    fn settings_dir(&self) -> PathBuf {
+    pub(super) fn settings_dir(&self) -> PathBuf {
         let legacy = self.root.join(".secrets");
         if !self.is_native() {
             return legacy;
@@ -445,7 +483,7 @@ impl Project {
             .output()
             .map_err(|_| "Could not run the Windows audio checks.")?;
         if result.status.success() {
-            let (engine, health) = self.engine(false)?;
+            let (engine, health) = self.engine(false, None)?;
             return Ok(PreparedPreview {
                 engine,
                 baseline: health.outgoing_error_count,
@@ -532,7 +570,8 @@ impl Project {
         let (send, listen) = self.devices()?.zoom_cables(outgoing, incoming)?;
         let voice_cable = send.map(Cable::reserve).transpose()?;
         let meeting_cable = listen.map(Cable::reserve).transpose()?;
-        let (engine, ready) = self.engine(true)?;
+        let transcript = self.is_native().then(crate::transcripts::new_id);
+        let (engine, ready) = self.engine(true, transcript.as_deref())?;
         let baseline = ready.zoom_baseline(outgoing.is_some(), incoming.is_some())?;
         let mut outgoing = outgoing
             .map(|selection| self.start_audio(selection, false, engine.endpoint)
@@ -571,9 +610,9 @@ impl Project {
         }
     }
 
-    fn engine(&self, start_docker: bool) -> Result<(EngineSession, health::Health), String> {
+    fn engine(&self, start_docker: bool, transcript: Option<&str>) -> Result<(EngineSession, health::Health), String> {
         if let Some(executable) = &self.bundled_engine {
-            return self.start_bundled_engine(executable);
+            return self.start_bundled_engine(executable, transcript);
         }
         let endpoint = health::Endpoint::DOCKER;
         let ready = match endpoint.read() {
@@ -592,18 +631,22 @@ impl Project {
     fn start_bundled_engine(
         &self,
         executable: &Path,
+        transcript: Option<&str>,
     ) -> Result<(EngineSession, health::Health), String> {
-        let mut process = AudioProcess::spawn(
-            quiet(executable)
-                .current_dir(&self.root)
-                .arg("--local")
-                .arg(self.settings_dir()),
-        )
+        let mut command = quiet(executable);
+        command.current_dir(&self.root).arg("--local").arg(self.settings_dir());
+        if let Some(id) = transcript {
+            command.args(["--transcript", id]);
+        }
+        let mut process = AudioProcess::spawn(&mut command)
         .map_err(|_| "Could not start the bundled audio engine. Run Setup again.")?;
         let endpoint = health::Endpoint::native(process.child.id());
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             if process.stopped() {
+                if transcript.is_some() {
+                    return Err("The local engine could not start meeting audio with transcript storage. Check your Voice Bridge profile and retry.".into());
+                }
                 return Err("The bundled audio engine stopped. Close other copies of Soniox Voice Bridge and press Start.".into());
             }
             match endpoint.read() {
@@ -822,6 +865,10 @@ pub struct ZoomSession {
 }
 
 impl ZoomSession {
+    pub fn transcript_error(&self) -> Option<String> {
+        self.monitor.transcript_error()
+    }
+
     pub fn error(&mut self) -> Option<String> {
         self.monitor
             .error()
@@ -1038,6 +1085,29 @@ mod tests {
                 .unwrap_err()
                 .contains("48,000 Hz")
         );
+    }
+
+    #[test]
+    fn hifi_route_requires_48000_hz_on_both_virtual_endpoints() {
+        let device = |name: &str, rate| Device {
+            name: name.into(),
+            sample_rate: Some(rate),
+            is_default: false,
+        };
+        let hifi_input = "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)";
+        let hifi_output = "Hi-Fi Cable Output (VB-Audio Hi-Fi Cable)";
+        let mut devices = Devices {
+            inputs: vec![device("Desk Mic", 48000), device("CABLE Output", 48000), device(hifi_output, 44100)],
+            outputs: vec![device("CABLE Input", 48000), device(hifi_input, 44100), device("Headphones", 48000)],
+        };
+        let outgoing = Selection { input: "Desk Mic".into(), output: "CABLE Input".into() };
+        let incoming = Selection { input: hifi_output.into(), output: "Headphones".into() };
+        let route = |devices: &Devices| devices.zoom_cables(Some(&outgoing), Some(&incoming));
+        assert!(route(&devices).unwrap_err().contains(hifi_output));
+        devices.inputs[2].sample_rate = Some(48000);
+        assert!(route(&devices).unwrap_err().contains(hifi_input));
+        devices.outputs[1].sample_rate = Some(48000);
+        assert_eq!(route(&devices), Ok((Some(Cable::STANDARD), Some(Cable::HI_FI))));
     }
 
     #[test]

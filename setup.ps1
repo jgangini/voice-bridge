@@ -1,30 +1,13 @@
 [CmdletBinding()]
 param(
-    [string]$CablePack,
     [string]$DockerProject,
     [switch]$OutgoingOnly,
-    [switch]$InstallCables,
     [switch]$CheckOnly,
     [switch]$NoLaunch
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'scripts/setup-cables.ps1')
 . (Join-Path $PSScriptRoot 'scripts/native-settings.ps1')
-
-function Select-CablePack {
-    Write-Host 'Select your licensed VB-CABLE A+B Windows download in the file picker.'
-    Write-Host 'Get the licensed package from https://vb-audio.com/Cable/VirtualCables.htm'
-    Add-Type -AssemblyName System.Windows.Forms
-    $picker = [Windows.Forms.OpenFileDialog]::new()
-    try {
-        $picker.Title = 'Select your VB-CABLE A+B download'
-        $picker.Filter = 'VB-CABLE A+B (*.zip;VBCable_AB_PackSetup.exe)|*.zip;VBCable_AB_PackSetup.exe'
-        $picker.CheckFileExists = $true
-        if ($picker.ShowDialog() -eq [Windows.Forms.DialogResult]::OK) { return $picker.FileName }
-        throw 'No cable installer was selected. Run Setup again when you have the A+B package.'
-    } finally { $picker.Dispose() }
-}
 
 function Remove-SetupDirectory([string]$Path, [string]$Programs) {
     if (![IO.Directory]::Exists($Path)) { return }
@@ -107,14 +90,12 @@ try {
             throw 'Extract the complete Voice Bridge setup ZIP before running setup.cmd.'
         }
     }
-    $audioHost = Join-Path $PSScriptRoot 'bin/zoom-host-bridge.exe'
-    $pairs = @()
-    if ($InstallCables -or $CablePack -or $CheckOnly) {
+    if ($CheckOnly) {
+        . (Join-Path $PSScriptRoot 'scripts/setup-cables.ps1')
+        $audioHost = Join-Path $PSScriptRoot 'bin/zoom-host-bridge.exe'
         $inventory = Get-BridgeAudioInventory -HostExecutable $audioHost
         $pairs = @(Get-BridgeCablePairs -Inventory $inventory)
-    }
-    $requiredPairs = if ($OutgoingOnly) { 1 } else { 2 }
-    if ($CheckOnly) {
+        $requiredPairs = if ($OutgoingOnly) { 1 } else { 2 }
         Write-Host "Package ready. Independent cable pairs detected: $($pairs.Count) / $requiredPairs."
         foreach ($pair in $pairs) { Write-Host "$($pair.Id): $($pair.Playback.name) -> $($pair.Recording.name)" }
         exit 0
@@ -148,17 +129,6 @@ try {
     $mutex = [Threading.Mutex]::new($false, 'Local\VoiceBridgeSetup', [ref]$created)
     if (!$created) { throw 'Another Voice Bridge setup is already running.' }
 
-    $installedDrivers = $false
-    if ($pairs.Count -lt $requiredPairs -and ($InstallCables -or $CablePack)) {
-        if (!$CablePack) {
-            $localPack = Join-Path $PSScriptRoot 'VBCABLE_A_B_Driver_Pack45.zip'
-            $CablePack = if ([IO.File]::Exists($localPack)) { $localPack } else { Select-CablePack }
-        }
-        $installedDrivers = Install-BridgeCableDrivers -HostExecutable $audioHost -CablePack $CablePack
-        if (!$installedDrivers) { throw 'The required independent audio cables are unavailable.' }
-    }
-
-
     Install-BridgeApp $PSScriptRoot $destination $DockerProject
     if (!$DockerProject) { Initialize-BridgeNativeSettings $destination $local }
     $app = Join-Path $destination 'bin/soniox-voice-bridge-ui.exe'
@@ -173,13 +143,12 @@ try {
     New-Item -Path $key -Force | Out-Null
     $shellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $uninstall = '"{0}" -NoProfile -ExecutionPolicy Bypass -File "{1}"' -f $shellPath, (Join-Path $destination 'scripts/uninstall.ps1')
-    $metadata = @{ DisplayName = 'Voice Bridge'; DisplayVersion = '0.1.3'; InstallLocation = $destination;
+    $metadata = @{ DisplayName = 'Voice Bridge'; DisplayVersion = '0.1.4'; InstallLocation = $destination;
         DisplayIcon = $app; UninstallString = $uninstall; QuietUninstallString = $uninstall }
     foreach ($name in $metadata.Keys) { Set-ItemProperty -LiteralPath $key -Name $name -Value $metadata[$name] }
     Write-Host 'Voice Bridge is installed. Open it from the Windows Start menu.'
-    if ($installedDrivers) {
-        Write-Host 'Restart Windows, then open Voice Bridge and choose the devices shown in its Zoom tab.'
-    } elseif (!$NoLaunch) {
+    Write-Host 'For meeting audio, install any missing VB-CABLE and Hi-Fi Cable drivers separately from https://vb-audio.com/Cable/.'
+    if (!$NoLaunch) {
         Start-Process -FilePath $app -WorkingDirectory $destination
     }
 } catch {

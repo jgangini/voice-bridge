@@ -1,16 +1,22 @@
 import type { Devices, Settings } from "./bridge";
 import { namedOptions, Picker, RefreshButton } from "./controls";
 
-export const isCable = (name: string) => /^CABLE(?:-[A-D])? (?:Input|Output|In|Out)\b/i.test(name);
-const circuit = (name: string) => name.split(" ")[0].toUpperCase();
+const cableEndpoint = (name: string) => /^(CABLE(?:-[A-D])?|Hi-Fi Cable) (Input|Output|In|Out)(?=\s|$)/i.exec(name);
+export const isCable = (name: string) => cableEndpoint(name) !== null;
+const circuit = (name: string) => cableEndpoint(name)?.[1].toUpperCase();
 const DIRECT_MIC = "direct";
 
 function zoomCables(devices: Devices) {
   return devices.outputs.flatMap(({ name: playback }) => {
-    if (!isCable(playback) || playback.split(" ")[1] !== "Input") return [];
-    const inputs = devices.inputs.filter(({ name }) => isCable(name) && circuit(name) === circuit(playback));
+    if (cableEndpoint(playback)?.[2].toLowerCase() !== "input") return [];
+    const inputs = devices.inputs.filter(({ name }) => circuit(name) === circuit(playback));
     return inputs.length === 1 ? [{ playback, recording: inputs[0].name }] : [];
   });
+}
+
+export function defaultOutgoingCable(devices: Devices) {
+  const cables = zoomCables(devices);
+  return (cables.find(({ playback }) => circuit(playback) === "CABLE") ?? cables[0])?.playback ?? "";
 }
 
 const physicalDevices = (devices: Devices["inputs"]) => devices.map(({ name }) => name).filter((name) => !isCable(name));

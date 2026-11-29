@@ -13,3 +13,4 @@
 
 En la instalación nativa el motor se ejecuta como proceso local. Docker Compose es una alternativa para alojar el motor. El acceso a los dispositivos de Windows sigue a cargo del host. Las claves de proyecto y organización y los ajustes del traductor pertenecen al perfil del usuario de Windows.
 
+La figura resume las rutas de audio. **Zoom** corresponde a **Meetings** en la interfaz. El motor nativo guarda los eventos de texto de ambas rutas en un único JSONL por sesión bajo el perfil local de Windows. La ventana independiente **History** abre y descarga archivos desde un IPC limitado al historial. En desarrollo, el navegador usa el puente local. [Uso y formato del registro](tutorial.md#consultar-transcripciones)

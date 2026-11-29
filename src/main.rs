@@ -1,6 +1,8 @@
 mod languages;
 mod relay;
 mod soniox;
+mod transcript_format;
+mod transcripts;
 mod voice_id;
 
 use anyhow::{Result, bail, ensure};
@@ -33,6 +35,7 @@ const LOCAL_PORT: u16 = 18766;
 struct Runtime {
     address: SocketAddr,
     secrets: PathBuf,
+    transcript: Option<String>,
 }
 
 impl Runtime {
@@ -41,11 +44,26 @@ impl Runtime {
             [] => Ok(Self {
                 address: ([0, 0, 0, 0], DOCKER_PORT).into(),
                 secrets: PathBuf::from("/run/bridge-secrets"),
+                transcript: None,
             }),
-            [flag, dir] if flag == "--local" && Path::new(dir).is_absolute() => Ok(Self {
-                address: ([127, 0, 0, 1], LOCAL_PORT).into(),
-                secrets: PathBuf::from(dir),
-            }),
+            [flag, dir, rest @ ..] if flag == "--local" && Path::new(dir).is_absolute() => {
+                let transcript = match rest {
+                    [] => None,
+                    [option, id] if option == "--transcript" => {
+                        let id = id.to_str().filter(|id| transcript_format::valid_id(id));
+                        Some(
+                            id.ok_or_else(|| anyhow::anyhow!("Invalid meeting transcript ID"))?
+                                .to_owned(),
+                        )
+                    }
+                    _ => bail!("Expected --transcript followed by a meeting transcript ID"),
+                };
+                Ok(Self {
+                    address: ([127, 0, 0, 1], LOCAL_PORT).into(),
+                    secrets: PathBuf::from(dir),
+                    transcript,
+                })
+            }
             _ => {
                 bail!("Use --local with an absolute secrets directory, or no arguments for Docker.")
             }
@@ -75,6 +93,7 @@ struct Settings {
     outgoing: Arc<Direction>,
     incoming: Arc<Direction>,
     secrets: PathBuf,
+    transcript: Option<transcripts::TranscriptLog>,
 }
 
 async fn read_key(secrets: &Path) -> Option<String> {
@@ -113,6 +132,7 @@ async fn health(State(settings): State<Arc<Settings>>) -> Json<Value> {
         "default_incoming_language":settings.incoming.language,
         "outgoing_error_count":count, "outgoing_error":error,
         "incoming_error_count":incoming_count, "incoming_error":incoming_error,
+        "transcript_error":settings.transcript.as_ref().and_then(transcripts::TranscriptLog::error),
         "outgoing_active":settings.outgoing.slot.available_permits() == 0,
         "incoming_active":settings.incoming.slot.available_permits() == 0}),
     )
@@ -164,12 +184,16 @@ async fn accept_audio(
                 };
                 let (key, voice) = (&key, &voice);
                 let ca_path = ca_path.as_path();
+                let options = soniox::SessionOptions {
+                    ca_path: Some(ca_path),
+                    track: settings.transcript.as_ref().map(|log| log.track(outgoing)),
+                };
                 relay::run(
                     &mut socket,
                     preferences,
                     delivery,
                     |languages, rate, input, output| async move {
-                        soniox::translate(key, &languages, voice, rate, input, output, ca_path)
+                        soniox::translate(key, &languages, voice, rate, input, output, options)
                             .await
                     },
                 )
@@ -207,6 +231,15 @@ async fn main() -> Result<()> {
         return timeout(Duration::from_secs(2), check_http()).await?;
     }
     let runtime = Runtime::parse(&args)?;
+    let listener = TcpListener::bind(runtime.address).await?;
+    let transcript = match runtime.transcript {
+        Some(id) => Some(
+            transcripts::TranscriptLog::start(&runtime.secrets, &id)
+                .await
+                .map_err(|_| anyhow::anyhow!("Could not open meeting transcript."))?,
+        ),
+        None => None,
+    };
     let app = Router::new()
         .route("/health", get(health))
         .route("/ws/audio", get(accept_audio))
@@ -215,8 +248,8 @@ async fn main() -> Result<()> {
             outgoing: Arc::new(Direction::new("OUT", "en", "Adrian")),
             incoming: Arc::new(Direction::new("IN", "es", "Maya")),
             secrets: runtime.secrets,
+            transcript,
         }));
-    let listener = TcpListener::bind(runtime.address).await?;
     eprintln!("Voice bridge listening on {}.", runtime.address);
     axum::serve(listener, app).await?;
     Ok(())
@@ -232,11 +265,35 @@ mod tests {
         let runtime = Runtime::parse(&["--local".into(), local.clone().into()]).unwrap();
         assert_eq!(runtime.address, SocketAddr::from(([127, 0, 0, 1], 18766)));
         assert_eq!(runtime.secrets, local);
+        assert!(runtime.transcript.is_none());
         let docker = Runtime::parse(&[]).unwrap();
         assert_eq!(docker.address, SocketAddr::from(([0, 0, 0, 0], 18765)));
         assert!(Runtime::parse(&["--local".into(), "relative".into()]).is_err());
         assert!(Runtime::parse(&["--local".into()]).is_err());
         assert!(Runtime::parse(&["--listen-all".into()]).is_err());
+        let args = |id: &str| {
+            [
+                "--local".into(),
+                local.clone().into(),
+                "--transcript".into(),
+                id.into(),
+            ]
+        };
+        assert_eq!(
+            Runtime::parse(&args("1745000000000-123-1"))
+                .unwrap()
+                .transcript
+                .as_deref(),
+            Some("1745000000000-123-1")
+        );
+        for id in [
+            "../123",
+            "1745000000000-123",
+            "1745000000000--1",
+            "1745000000000-123-四",
+        ] {
+            assert!(Runtime::parse(&args(id)).is_err());
+        }
     }
 
     #[tokio::test]

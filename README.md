@@ -28,7 +28,11 @@
 
 ## Instalación en Windows
 
-Descarga [VoiceBridge-Setup-x64.exe](https://github.com/jgangini/voice-bridge/releases/latest/download/VoiceBridge-Setup-x64.exe) y abre **Voice Bridge** desde Inicio. Necesitas WebView2, un micrófono y una clave de proyecto de Soniox. Guarda tu clave en **Settings** y abre **Preview** para escuchar tu voz traducida en los auriculares. Para traducir en **Meetings**, usa VB-CABLE con una aplicación que permita elegir micrófono y altavoz, como Zoom.
+Descarga [VoiceBridge-Setup-x64.exe](https://github.com/jgangini/voice-bridge/releases/latest/download/VoiceBridge-Setup-x64.exe) e instala la aplicación. Si vas a usar **Meetings** con traducción en ambos sentidos, instala **VB-CABLE** y **Hi-Fi Cable** con los asistentes oficiales de [VB-Audio](https://vb-audio.com/Cable/) en un paso aparte. Reinicia Windows después de instalar los controladores. **Preview** funciona con el micrófono y los auriculares físicos.
+
+Abre **Voice Bridge** desde Inicio. Necesitas WebView2, un micrófono y una clave de proyecto de Soniox. Guarda tu clave en **Settings** y abre **Preview** para escuchar tu voz traducida en los auriculares. Para reuniones en Zoom, sigue la [configuración de audio de ida y vuelta](docs/tutorial.md#usar-audio-traducido-en-reuniones).
+
+Después de una reunión, abre **Documents → History** para consultar o descargar la [transcripción en JSONL](docs/tutorial.md#consultar-transcripciones).
 
 ## Compilar desde el código
 

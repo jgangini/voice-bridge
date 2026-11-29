@@ -19,7 +19,7 @@ pub(super) enum Operation {
     StopZoom,
     AudioStatus,
     SaveLanguages(LanguageUpdate),
-    ToggleZoomLanguage,
+    ToggleZoomLanguage { live_only: bool },
     ChooseAudio(PathBuf),
     StartRecording(Option<String>),
     FinishRecording,
@@ -79,7 +79,7 @@ impl AudioWorker {
     pub(super) fn queue_zoom_language_toggle(&self) {
         let (reply, _) = mpsc::channel();
         let _ = self.commands.try_send(Job {
-            operation: Operation::ToggleZoomLanguage,
+            operation: Operation::ToggleZoomLanguage { live_only: true },
             reply,
         });
     }
@@ -152,6 +152,7 @@ impl AudioWorker {
 struct AudioSession {
     active: Option<ActiveAudio>,
     message: String,
+    zoom_error: Option<String>,
     last_zoom_translation: Option<String>,
     recording: Option<Recording>,
     automatic_finish: Option<Result<NamedTempFile, String>>,
@@ -212,6 +213,10 @@ impl Sample {
 struct AudioStatus<'a> {
     mode: Option<&'static str>,
     message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zoom_error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcript_error: Option<String>,
 }
 
 impl AudioSession {
@@ -255,10 +260,11 @@ impl AudioSession {
             Operation::StartPreview(selection) => self.start_preview(project, selection),
             Operation::StartZoom(setup) => self
                 .start_zoom(project, setup)
-                .inspect_err(|error| self.message.clone_from(error)),
+                .inspect_err(|error| self.zoom_error = Some(error.clone())),
             Operation::StopAudio => {
                 self.active = None;
                 self.message = "Audio stopped".into();
+                self.zoom_error = None;
                 to_value(self.status())
             }
             Operation::StopZoom if !matches!(self.active, Some(ActiveAudio::Zoom(_))) => {
@@ -266,14 +272,13 @@ impl AudioSession {
             }
             Operation::StopZoom => self.handle(project, samples, Operation::StopAudio),
             Operation::AudioStatus => {
-                if let Some(error) = self.active.as_mut().and_then(ActiveAudio::error) {
-                    self.active = None;
-                    self.message = error;
-                }
+                self.check_audio();
                 to_value(self.status())
             }
             Operation::SaveLanguages(update) => self.save_languages(project, update),
-            Operation::ToggleZoomLanguage => self.toggle_zoom_language(project),
+            Operation::ToggleZoomLanguage { live_only } => {
+                self.toggle_zoom_language(project, live_only)
+            }
             Operation::ChooseAudio(path) => {
                 let name = path
                     .file_name()
@@ -303,7 +308,22 @@ impl AudioSession {
     fn status(&self) -> AudioStatus<'_> {
         AudioStatus {
             mode: self.active.as_ref().map(ActiveAudio::mode),
-            message: &self.message,
+            message: self.zoom_error.as_deref().unwrap_or(&self.message),
+            zoom_error: self.zoom_error.as_deref(),
+            transcript_error: match &self.active {
+                Some(ActiveAudio::Zoom(zoom)) => zoom.transcript_error(),
+                _ => None,
+            },
+        }
+    }
+
+    fn check_audio(&mut self) {
+        let Some(error) = self.active.as_mut().and_then(ActiveAudio::error) else {
+            return;
+        };
+        match self.active.take() {
+            Some(ActiveAudio::Zoom(_)) => self.zoom_error = Some(error),
+            _ => self.message = error,
         }
     }
 
@@ -329,7 +349,10 @@ impl AudioSession {
         to_value(languages)
     }
 
-    fn toggle_zoom_language(&mut self, project: &Project) -> Result<Value, String> {
+    fn toggle_zoom_language(&mut self, project: &Project, live_only: bool) -> Result<Value, String> {
+        if live_only && !matches!(self.active, Some(ActiveAudio::Zoom(_))) {
+            return Ok(Value::Null);
+        }
         let mut languages = project_languages(project)?;
         if self.recording.is_some() || matches!(self.active, Some(ActiveAudio::Preview(_))) {
             return to_value(languages);
@@ -382,6 +405,7 @@ impl AudioSession {
             .map_err(|error| format!("Could not start the audio host: {error}"))?;
         self.active = Some(ActiveAudio::Preview(preview));
         self.message = "Preview is running.".into();
+        self.zoom_error = None;
         to_value(self.status())
     }
 
@@ -395,6 +419,7 @@ impl AudioSession {
         let zoom = project.start_zoom(outgoing.as_ref(), incoming.as_ref())?;
         self.active = Some(ActiveAudio::Zoom(zoom));
         self.message = "Meeting audio is running.".into();
+        self.zoom_error = None;
         to_value(self.status())
     }
 
@@ -481,7 +506,9 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             let project = Project::locate().unwrap();
             let audio = AudioWorker::new(Ok(project.clone()));
-            let toggle = || audio.request(Operation::ToggleZoomLanguage).unwrap();
+            assert!(audio.request(Operation::ToggleZoomLanguage { live_only: true }).unwrap().is_null());
+            assert_eq!(project_languages(&project).unwrap().outgoing, "en");
+            let toggle = || audio.request(Operation::ToggleZoomLanguage { live_only: false }).unwrap();
             let save = |native, outgoing| {
                 audio
                     .request(Operation::SaveLanguages(LanguageUpdate {

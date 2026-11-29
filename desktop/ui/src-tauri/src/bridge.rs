@@ -3,6 +3,7 @@ use crate::host::{Project, Selection};
 use crate::languages::Languages;
 use crate::model::{VoiceEntry, project_languages, to_value};
 use crate::session::{AudioWorker, LanguageUpdate, Operation};
+use crate::transcripts;
 use crate::voices::{self, Balance};
 use crate::zoom_setup::Setup;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,9 @@ pub(super) enum Request {
     StartPreview { selection: Selection },
     StartZoom { setup: Setup },
     ConfigureZoomControls { show: bool, setup: Option<Setup> },
+    ListTranscripts {},
+    ReadTranscript { id: String },
+    DownloadTranscript { id: String },
     StopAudio,
     AudioStatus,
     ChooseAudio {},
@@ -46,6 +50,13 @@ impl Request {
                 | Self::FinishRecording | Self::CancelRecording | Self::CloneVoice { .. }
         )
     }
+
+    fn allowed_in_history(&self) -> bool {
+        matches!(
+            self,
+            Self::ListTranscripts {} | Self::ReadTranscript { .. } | Self::DownloadTranscript { .. }
+        )
+    }
 }
 
 pub(super) struct Bridge {
@@ -61,6 +72,21 @@ struct ZoomControlsConfig {
     show: bool,
     setup: Option<Setup>,
     main_hidden: bool,
+    dismissed: bool,
+}
+
+impl ZoomControlsConfig {
+    fn visible(&self, live: bool) -> bool {
+        self.main_hidden || (!self.dismissed && (self.show || live))
+    }
+
+    fn configure(&mut self, show: bool, setup: Option<Setup>) {
+        if show && !self.show {
+            self.dismissed = false;
+        }
+        self.show = show;
+        self.setup = if show { setup } else { None };
+    }
 }
 
 impl Bridge {
@@ -80,27 +106,36 @@ impl Bridge {
             .lock()
             .map_err(|_| "Could not read meeting controls.")?;
         // Read the audio state under the visibility lock so concurrent polls cannot apply stale window state.
+        let starting = matches!(&operation, Operation::StartZoom(_));
         let status = self.audio.request(operation)?;
         let live = status["mode"] == "zoom";
-        let main = (!self.browser).then(|| app.get_webview_window("main")).flatten();
-        if !live
-            && controls.main_hidden
-            && let Some(main) = &main
-            && main.show().is_ok()
-        {
-            let _ = main.unminimize();
-            controls.main_hidden = false;
+        crate::zoom_shortcut::set_enabled(app, live, queue_zoom_language_toggle);
+        if starting && live {
+            controls.dismissed = false;
         }
-        let dock_visible =
-            set_zoom_controls_visible(app, controls.show || live || controls.main_hidden);
+        let dock_visible = set_zoom_controls_visible(app, controls.visible(live));
         if live
             && dock_visible
             && !controls.main_hidden
-            && let Some(main) = &main
+            && !self.browser
+            && let Some(main) = app.get_webview_window("main")
         {
             controls.main_hidden = main.hide().is_ok();
         }
         Ok(status)
+    }
+
+    fn close_zoom_controls(&self, app: &AppHandle) -> Result<Value, String> {
+        let mut controls = self.zoom_controls.lock().map_err(|_| "Could not close meeting controls.")?;
+        if !self.browser && let Some(main) = app.get_webview_window("main") {
+            main.show().map_err(|_| "Could not restore the main window.")?;
+            let _ = main.unminimize();
+            let _ = main.set_focus();
+            controls.main_hidden = false;
+        }
+        controls.dismissed = true;
+        set_zoom_controls_visible(app, false);
+        Ok(Value::Null)
     }
 
     fn zoom_controls_state(&self, project: &Project, status: &Value) -> Result<Value, String> {
@@ -111,6 +146,8 @@ impl Bridge {
         Ok(serde_json::json!({
             "live": status["mode"] == "zoom",
             "canStart": status["mode"].is_null() && controls.setup.is_some(),
+            "error": status["zoom_error"].as_str(),
+            "transcriptError": status["transcript_error"].as_str(),
             "languages": project_languages(project)?,
         }))
     }
@@ -156,7 +193,7 @@ impl Bridge {
             Request::SaveLanguages { languages } => {
                 self.audio.request(Operation::SaveLanguages(languages))
             }
-            Request::ToggleZoomLanguage {} => self.audio.request(Operation::ToggleZoomLanguage),
+            Request::ToggleZoomLanguage {} => self.audio.request(Operation::ToggleZoomLanguage { live_only: false }),
             Request::StartPreview { selection } => {
                 self.audio.request(Operation::StartPreview(selection))
             }
@@ -164,16 +201,29 @@ impl Bridge {
                 self.request_zoom_status(app, Operation::StartZoom(setup))
             }
             Request::ConfigureZoomControls { show, setup } => {
-                {
-                    let mut controls = self
-                        .zoom_controls
-                        .lock()
-                        .map_err(|_| "Could not configure meeting controls.")?;
-                    controls.show = show;
-                    controls.setup = if show { setup } else { None };
-                }
+                self.zoom_controls
+                    .lock()
+                    .map_err(|_| "Could not configure meeting controls.")?
+                    .configure(show, setup);
                 self.request_zoom_status(app, Operation::AudioStatus)?;
                 Ok(Value::Null)
+            }
+            Request::ListTranscripts {} => to_value(if project.is_native() {
+                transcripts::list(&project.settings_dir())?
+            } else {
+                Vec::new()
+            }),
+            Request::ReadTranscript { id } => {
+                if !project.is_native() {
+                    return Err("Saved transcripts require the local Windows engine.".into());
+                }
+                to_value(transcripts::read(&project.settings_dir(), &id)?)
+            }
+            Request::DownloadTranscript { id } => {
+                if !project.is_native() {
+                    return Err("Saved transcripts require the local Windows engine.".into());
+                }
+                Ok(Value::String(transcripts::download(&project.settings_dir(), &id)?))
             }
             Request::StopAudio => self.request_zoom_status(app, Operation::StopAudio),
             Request::AudioStatus => {
@@ -218,7 +268,6 @@ fn set_zoom_controls_visible(app: &AppHandle, visible: bool) -> bool {
         return visible;
     }
     if !visible {
-        crate::zoom_shortcut::set_enabled(app, false, queue_zoom_language_toggle);
         crate::dock_dismiss::set_enabled(app, false);
         let _ = bar.hide();
         return false;
@@ -234,7 +283,6 @@ fn set_zoom_controls_visible(app: &AppHandle, visible: bool) -> bool {
         let _ = bar.set_position(tauri::PhysicalPosition::new(x, work.position.y));
     }
     if bar.show().is_ok() {
-        crate::zoom_shortcut::set_enabled(app, true, queue_zoom_language_toggle);
         if let (Ok(size), Ok(scale)) = (bar.inner_size(), bar.scale_factor()) {
             crate::dock_dismiss::set_enabled(
                 app,
@@ -254,11 +302,31 @@ fn queue_zoom_language_toggle(app: &AppHandle) {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum ZoomControl {
     State,
-    SetSpokenLanguage { language: String },
-    SetOutgoingLanguage { language: String },
-    SetFolded { folded: bool },
+    SetLanguage { field: ZoomLanguage, language: String },
+    SetFolded { folded: bool, show_error: bool },
     Start {},
     Stop,
+    Close,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ZoomLanguage {
+    Native,
+    Outgoing,
+    Incoming,
+}
+
+impl ZoomLanguage {
+    fn update(self, language: String) -> LanguageUpdate {
+        let mut update = LanguageUpdate::default();
+        *match self {
+            Self::Native => &mut update.native,
+            Self::Outgoing => &mut update.outgoing,
+            Self::Incoming => &mut update.incoming,
+        } = Some(language);
+        update
+    }
 }
 
 #[tauri::command]
@@ -271,24 +339,11 @@ pub(super) async fn zoom_control(app: AppHandle, request: ZoomControl) -> Result
                 let status = bridge.request_zoom_status(&app, Operation::AudioStatus)?;
                 bridge.zoom_controls_state(project, &status)
             }
-            ZoomControl::SetSpokenLanguage { language } => {
-                bridge
-                    .audio
-                    .request(Operation::SaveLanguages(LanguageUpdate {
-                        native: Some(language),
-                        ..Default::default()
-                    }))
-            }
-            ZoomControl::SetOutgoingLanguage { language } => {
-                bridge
-                    .audio
-                    .request(Operation::SaveLanguages(LanguageUpdate {
-                        outgoing: Some(language),
-                        ..Default::default()
-                    }))
-            }
-            ZoomControl::SetFolded { folded } => {
-                resize_zoom_controls(&app, folded)?;
+            ZoomControl::SetLanguage { field, language } => bridge
+                .audio
+                .request(Operation::SaveLanguages(field.update(language))),
+            ZoomControl::SetFolded { folded, show_error } => {
+                resize_zoom_controls(&app, folded, show_error)?;
                 Ok(Value::Null)
             }
             ZoomControl::Start {} => {
@@ -306,20 +361,25 @@ pub(super) async fn zoom_control(app: AppHandle, request: ZoomControl) -> Result
                 let status = bridge.request_zoom_status(&app, Operation::StopZoom)?;
                 bridge.zoom_controls_state(project, &status)
             }
+            ZoomControl::Close => bridge.close_zoom_controls(&app),
         }
     })
     .await
     .map_err(|_| "Could not update the meeting controls. Try again.".to_owned())?
 }
 
-fn resize_zoom_controls(app: &AppHandle, folded: bool) -> Result<(), String> {
+fn resize_zoom_controls(app: &AppHandle, folded: bool, show_error: bool) -> Result<(), String> {
     let bar = app
         .get_webview_window("zoom-controls")
         .ok_or("The meeting bar is unavailable.")?;
     let resize_error = "Could not resize the meeting bar.";
     let current = bar.inner_size().map_err(|_| resize_error)?;
     let scale = bar.scale_factor().map_err(|_| resize_error)?;
-    let logical_height = if folded { ZOOM_FOLDED_HEIGHT } else { 55.0 };
+    let logical_height = match (folded, show_error) {
+        (true, _) => ZOOM_FOLDED_HEIGHT,
+        (false, true) => 105.0,
+        (false, false) => 55.0,
+    };
     let height = (logical_height * scale).round() as u32;
     if height != current.height {
         bar.set_size(tauri::PhysicalSize::new(current.width, height))
@@ -333,6 +393,9 @@ fn resize_zoom_controls(app: &AppHandle, folded: bool) -> Result<(), String> {
 pub(super) async fn voice_bridge(window: WebviewWindow, request: Request) -> Result<Value, String> {
     if window.label() == "settings" && !request.allowed_in_settings() {
         return Err("That audio action is not available from Settings.".into());
+    }
+    if window.label() == "history" && !request.allowed_in_history() {
+        return Err("That action is not available from History.".into());
     }
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || app.state::<Bridge>().handle(&app, request))
@@ -409,6 +472,43 @@ pub(super) async fn settings_window(window: WebviewWindow, request: SettingsWind
 }
 
 #[tauri::command]
+pub(super) async fn open_history_window(window: WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only Voice Bridge can open History.".into());
+    }
+    let app = window.app_handle();
+    if let Some(history) = app.get_webview_window("history") {
+        return history.set_focus().map_err(|_| "Could not focus History.".into());
+    }
+    let history = WebviewWindowBuilder::new(app, "history", WebviewUrl::App("index.html#transcripts".into()))
+        .owner(&window)
+        .map_err(|_| "Could not attach History to Voice Bridge.")?
+        .title("Voice Bridge History")
+        .inner_size(750.0, 500.0)
+        .center()
+        .decorations(false)
+        .resizable(false)
+        .skip_taskbar(true)
+        .theme(Some(tauri::Theme::Dark))
+        .visible(false)
+        .build()
+        .map_err(|_| "Could not open the History window.")?;
+
+    let owner = window.clone();
+    history.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            let _ = owner.set_enabled(true);
+            let _ = owner.set_focus();
+        }
+    });
+    if window.set_enabled(false).and_then(|_| history.show()).and_then(|_| history.set_focus()).is_err() {
+        let _ = history.close();
+        return Err("Could not activate the History window.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub(super) async fn preview_voice_sample(app: AppHandle) -> Result<Response, String> {
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<Bridge>()
@@ -428,6 +528,7 @@ struct Settings {
     languages: Languages,
     preview: Selection,
     zoom: Setup,
+    transcripts_available: bool,
 }
 
 fn settings(project: &Project) -> Result<Settings, String> {
@@ -436,8 +537,7 @@ fn settings(project: &Project) -> Result<Settings, String> {
     let zoom = Setup::load(installed).unwrap_or_else(|| {
         let mut setup = Setup::default();
         if installed && let Ok(devices) = project.devices() {
-            setup.outgoing = crate::zoom_setup::playback_cables(&devices)
-                .next()
+            setup.outgoing = crate::zoom_setup::preferred_outgoing_cable(&devices)
                 .map(|cable| cable.name.clone())
                 .unwrap_or_default();
             setup.choose_incoming(&devices);
@@ -451,6 +551,7 @@ fn settings(project: &Project) -> Result<Settings, String> {
         languages: project_languages(project)?,
         preview,
         zoom,
+        transcripts_available: project.is_native(),
     })
 }
 
@@ -561,14 +662,31 @@ mod tests {
     }
 
     #[test]
-    fn floating_bar_cannot_change_incoming_language_or_read_keys() {
+    fn floating_bar_can_change_incoming_language_but_cannot_read_keys() {
+        assert!(matches!(
+            serde_json::from_value::<ZoomControl>(
+                json!({"action": "set_language", "field": "incoming", "language": "fr"})
+            ).unwrap(),
+            ZoomControl::SetLanguage { field: ZoomLanguage::Incoming, language } if language == "fr"
+        ));
         for request in [
             json!({"action": "settings"}),
             json!({"action": "speech_key"}),
-            json!({"action": "set_spoken_language", "language": "en", "incoming": "fr"}),
+            json!({"action": "set_language", "field": "native", "language": "en", "incoming": "fr"}),
         ] {
             assert!(serde_json::from_value::<ZoomControl>(request).is_err());
         }
+    }
+
+    #[test]
+    fn a_stopped_meeting_keeps_the_dock_until_it_is_dismissed() {
+        let mut controls = ZoomControlsConfig { main_hidden: true, ..Default::default() };
+        assert!(controls.visible(false));
+        controls.main_hidden = false;
+        controls.show = true;
+        controls.dismissed = true;
+        assert!(!controls.visible(false));
+        assert!(!controls.visible(true));
     }
 
     #[test]
@@ -592,6 +710,30 @@ mod tests {
         assert!(!update.allowed_from("main"));
         assert!(!update.allowed_from("zoom-controls"));
         assert!(!Request::StartZoom { setup: Setup::default() }.allowed_in_settings());
+        assert!(!Request::ListTranscripts {}.allowed_in_settings());
+        assert!(!Request::ReadTranscript { id: "1-2-3".into() }.allowed_in_settings());
+        assert!(!Request::DownloadTranscript { id: "1-2-3".into() }.allowed_in_settings());
         assert!(Request::StartRecording { input: None }.allowed_in_settings());
+    }
+
+    #[test]
+    fn history_window_only_allows_transcript_reads() {
+        for action in [
+            Request::ListTranscripts {},
+            Request::ReadTranscript { id: "1-2-3".into() },
+            Request::DownloadTranscript { id: "1-2-3".into() },
+        ] {
+            assert!(action.allowed_in_history());
+        }
+        for action in [
+            Request::Settings,
+            Request::Voices,
+            Request::SaveProjectKey { value: String::new() },
+            Request::StartZoom { setup: Setup::default() },
+            Request::StopAudio,
+            Request::StartRecording { input: None },
+        ] {
+            assert!(!action.allowed_in_history());
+        }
     }
 }

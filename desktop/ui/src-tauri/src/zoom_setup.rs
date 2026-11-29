@@ -47,9 +47,10 @@ impl Setup {
         let Some(outgoing) = Cable::of(&self.outgoing) else {
             return false;
         };
-        if let Some(second) = devices.outputs.iter().find(|device| {
-            Cable::of(&device.name) != Some(outgoing) && is_playback_cable(device, devices)
-        }) {
+        if let Some(second) = playback_cables(devices)
+            .filter(|device| Cable::of(&device.name) != Some(outgoing))
+            .min_by_key(|device| Cable::of(&device.name) != Some(Cable::HI_FI))
+        {
             self.incoming.clone_from(&second.name);
             return true;
         }
@@ -119,11 +120,15 @@ fn recording_end<'a>(devices: &'a Devices, playback: &str) -> Option<&'a Device>
 
 fn is_playback_cable(device: &Device, devices: &Devices) -> bool {
     // The separate 16-channel pin is part of the same VB-CABLE circuit.
-    device.name.split_whitespace().nth(1) == Some("Input")
+    Cable::playback(&device.name).is_some()
         && recording_end(devices, &device.name).is_some()
 }
 
-pub(super) fn playback_cables(devices: &Devices) -> impl Iterator<Item = &Device> {
+pub(super) fn preferred_outgoing_cable(devices: &Devices) -> Option<&Device> {
+    playback_cables(devices).min_by_key(|device| Cable::of(&device.name) != Some(Cable::STANDARD))
+}
+
+fn playback_cables(devices: &Devices) -> impl Iterator<Item = &Device> {
     devices
         .outputs
         .iter()
@@ -143,6 +148,35 @@ mod tests {
         assert!(Setup::read_from(&path).is_none());
         std::fs::write(&path, br#"{"microphone":"Desk Mic"}"#).unwrap();
         assert_eq!(Setup::read_from(&path).unwrap().microphone, "Desk Mic");
+    }
+
+    #[test]
+    fn zoom_setup_prefers_basic_outgoing_and_hifi_incoming() {
+        let hifi_input = "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)";
+        let hifi_output = "Hi-Fi Cable Output (VB-Audio Hi-Fi Cable)";
+        let device = |name: &str| Device {
+            name: name.into(),
+            sample_rate: Some(48_000),
+            is_default: false,
+        };
+        let devices = Devices {
+            inputs: ["Razer microphone", "CABLE Output", "CABLE-A Output", hifi_output]
+                .map(device).into(),
+            outputs: ["Razer headphones", "CABLE-A Input", hifi_input, "CABLE In 16ch", "CABLE Input"]
+                .map(device).into(),
+        };
+        let mut setup = Setup {
+            microphone: "Razer microphone".into(),
+            headphones: "Razer headphones".into(),
+            outgoing: preferred_outgoing_cable(&devices).unwrap().name.clone(),
+            ..Default::default()
+        };
+        assert_eq!(setup.outgoing, "CABLE Input");
+        assert!(setup.choose_incoming(&devices));
+        assert_eq!(setup.incoming, hifi_input);
+        let (outgoing, incoming) = setup.routes(&devices).unwrap();
+        assert_eq!(outgoing.unwrap().output, "CABLE Input");
+        assert_eq!(incoming.unwrap().input, hifi_output);
     }
 
     #[test]
